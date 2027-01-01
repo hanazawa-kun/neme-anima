@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Neme-Anima one-click installer
+# Neme-Anima legacy Linux installer (includes external trainer setup)
 # ------------------------------
 #
 # Walks an entry-level user from a fresh checkout to a running UI:
@@ -16,12 +16,14 @@
 #   6. clones tdrussell/diffusion-pipe into $DIFFUSION_PIPE_DIR (default: ~/diffusion-pipe)
 #   7. creates a venv inside that clone and installs its requirements
 #   8. downloads the three Anima training weight files from HuggingFace
-#   9. writes ~/.neme-anima/training-defaults.json so the UI's Settings tab
-#      shows the four trainer paths pre-filled for new projects
+#   9. writes ~/.neme-anima/training-defaults.json for the legacy Training UI
 #  10. downloads the danbooru tag list used for tag autocomplete
 #  11. launches `uv run neme-anima ui`
 #
 # Usage: bash install_and_run.sh
+#
+# This checkout does not expose the Training UI or its API. See README.md for
+# manual installation if you only need the active extraction and export workflow.
 #
 # The script is idempotent: re-running skips work that's already done.
 #
@@ -57,7 +59,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 if [[ ! -f pyproject.toml ]] || ! grep -q '^name = "neme-anima"' pyproject.toml; then
-    fail "this script must live at the root of the neme-extractor repo"
+    fail "this script must live at the root of the neme-anima repo"
 fi
 
 DIFFUSION_PIPE_DIR="${DIFFUSION_PIPE_DIR:-$HOME/diffusion-pipe}"

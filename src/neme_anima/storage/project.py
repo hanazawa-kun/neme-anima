@@ -12,7 +12,7 @@ Layout under the project root:
 
 Multi-character data model:
     A project owns a list of ``Character`` records. Each character carries
-    its own reference images and training config. A single-character project
+    its own reference images and identity settings. A single-character project
     (the historical shape) auto-migrates to one ``"default"`` character.
     Files on disk stay flat under ``kept/`` — the per-frame metadata row
     carries ``character_slug`` so per-character grouping happens at read time

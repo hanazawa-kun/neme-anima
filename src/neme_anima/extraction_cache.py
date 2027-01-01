@@ -9,8 +9,8 @@ stages and re-evaluate identification + selection + tagging only.
 The catch: the cache is only valid as long as the scene / detect / track
 thresholds that produced it match the *current* thresholds. If the user
 tightens ``track_thresh`` and reruns, they'll get the old tracks. The UI
-hides that footgun by disabling Re-process when the cache is stale and
-disabling Extract when there's nothing scan-affecting to redo.
+warns when Re-process would use a stale cache and disables Extract when a
+completed scan is current.
 
 This module is the bookkeeping for that:
 

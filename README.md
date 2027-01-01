@@ -1,215 +1,213 @@
 # Neme-Anima
 
-A two-step character dataset builder for anime LoRAs, running natively on Windows 11 (no WSL, no emulator):
+Neme-Anima membantu menyiapkan dataset gambar karakter anime untuk pelatihan LoRA. Masukkan video dan gambar referensi, ekstrak potongan gambar karakter, periksa hasilnya di browser, lalu unduh pasangan gambar dan caption untuk trainer eksternal seperti kohya-ss, OneTrainer, atau sd-scripts.
 
-1. Extract crops of one or more characters from a video using reference images.
-2. Auto-tag each crop with WD14 danbooru tags and natural-language captions, then reorganize the dataset from the UI.
+Repo: [hanazawa-kun/neme-anima](https://github.com/hanazawa-kun/neme-anima) · [Laporkan masalah](https://github.com/hanazawa-kun/neme-anima/issues) · [Riwayat perubahan](CHANGELOG.md)
 
-The output (`.png` + kohya-style `.txt`) is ready for any external trainer (kohya-ss, OneTrainer, sd-scripts, diffusion-pipe, ...). This fork has no built-in trainer.
+Tab yang aktif pada checkout ini adalah **Sources**, **Frames**, dan **Settings**. Beberapa berkas Training lama masih ada di repo, tetapi tab dan API Training tidak diaktifkan. Gunakan **Export** untuk membawa dataset ke trainer eksternal.
 
-<p align="center"><img src="docs/chie.png" alt="Result with a Chie LoRA applied to Anima" width="50%"></p>
+<p align="center"><img src="docs/chie.png" alt="Contoh hasil LoRA karakter Chie pada Anima" width="50%"></p>
 
-## Pipeline
+## Isi panduan
 
-For each video:
+1. [Instal dan jalankan](#instal-dan-jalankan)
+2. [Proyek pertama](#proyek-pertama)
+3. [Crop manual](#crop-manual)
+4. [Pengaturan proyek dan default](#pengaturan-proyek-dan-default)
+5. [Lokasi data](#lokasi-data)
+6. [Perintah terminal](#perintah-terminal)
+7. [Pemecahan masalah](#pemecahan-masalah)
+8. [Pengembangan dan pengujian](#pengembangan-dan-pengujian)
 
-1. PySceneDetect splits it into shots.
-2. DeepGHS YOLO (via `imgutils`) detects characters per frame.
-3. ByteTrack links detections into per-shot tracklets.
-4. CCIP matches tracklets to each character's reference images and assigns tracklets to whichever character scores best (or rejects them if no character matches).
-5. 1-3 frames per kept tracklet are picked by sharpness, visibility, and aspect ratio.
-6. Each pick is cropped at longest-side 1024 with the original background.
-7. CCIP runs over the kept crops a second time to drop near-duplicates inside a sliding window.
-8. WD14 EVA02-Large v3 writes a kohya-style `.txt` next to each `.png`.
+## Instal dan jalankan
 
-Detections and tracklets are cached so threshold re-runs skip the slow stages.
+### Windows: cara yang disarankan
 
-## Requirements
+- Gunakan Windows 64-bit, Git, koneksi internet, dan `winget` (dari **App Installer**) jika tool pendukung belum terpasang. Installer memasang Visual C++ Redistributable x64, `uv`, Node.js LTS, dan FFmpeg.
+- Untuk ekstraksi dan tagging, siapkan GPU NVIDIA dengan driver yang mendukung **CUDA 13** (installer memeriksa seri driver 580 atau lebih baru). PyTorch dan ONNX Runtime GPU dipasang lewat `uv`; CUDA Toolkit terpisah tidak diperlukan untuk instalasi ini.
+- Repo menggunakan Python 3.11 melalui `.python-version` dan menerima Python 3.11–3.12. Siapkan ruang untuk paket GPU, bobot model yang diunduh saat diperlukan, dan hasil ekstraksi. Hasil PNG full frame bisa jauh lebih besar daripada crop.
 
-- Windows 11 24H2, 64-bit (Windows 10 64-bit also works)
-- NVIDIA GPU, 4 GB VRAM minimum, 8 GB comfortable; driver 580 or newer (CUDA 13 builds of PyTorch and ONNX Runtime, which support RTX 20/30/40 and the RTX 50-series including the RTX 5090; no separate CUDA Toolkit install is needed)
-- About 10 GB free disk for Python packages plus about 2.8 GB of model weights
+Buka **PowerShell** atau **Command Prompt** di folder tempat Anda menyimpan aplikasi:
 
-The installer sets up everything else with `winget`: Visual C++ runtime, `uv`, Node.js LTS and `ffmpeg`.
-
-## One-click install and run
-
-```bat
+```powershell
 git clone https://github.com/hanazawa-kun/neme-anima.git
 cd neme-anima
-install_and_run.bat
+.\install_and_run.bat
 ```
 
-Or double-click `install_and_run.bat` in Explorer. It runs `install_and_run.ps1` with a process-local execution-policy bypass (nothing system-wide changes), builds the web UI, downloads the danbooru tag list and starts the server.
+Anda juga bisa mengunduh ZIP dari GitHub, mengekstraknya, lalu menjalankan `install_and_run.bat` dari Explorer. Jika path terlalu panjang, pindahkan folder aplikasi ke lokasi pendek seperti `C:\neme-anima`.
 
-Re-running is safe: finished steps are skipped. After `git pull`, run it again to update dependencies and rebuild the UI. Next time, just double-click `start.bat`.
+Installer menyiapkan `.venv`, menjalankan pemeriksaan `doctor`, membangun antarmuka web, dan mengunduh daftar tag untuk autocomplete. Saat selesai, antarmuka dibuka di **http://127.0.0.1:9999**. Biarkan terminal terbuka selama memakai aplikasi. Pada pemakaian berikutnya jalankan `.\start.bat`. Untuk memperbarui clone Git, hentikan server, jalankan `git pull`, lalu jalankan installer lagi agar dependensi dan antarmuka ikut diperbarui.
 
-Options for `install_and_run.ps1`: `-NoLaunch` (install only), `-SkipTags` (skip the tag-list download).
+Jika hanya ingin memasang aplikasi, pakai `.\install_and_run.bat -NoLaunch`. Tambahkan `-SkipTags` untuk melewati unduhan daftar tag; daftar ini bisa diunduh kemudian dengan `uv run --no-sync neme-anima tags fetch`.
 
-Keep the repo in a short path such as `C:\neme-anima`. PyTorch has deeply nested folders, and Windows long-path support is off by default; the installer warns if it is.
+### Instalasi manual
 
-### Installer troubleshooting
-
-**Stops at step 5/7 with `uv.exe : Using Python ... environment at: ...` / `NativeCommandError`.**
-Seen when the folder has no `.venv` yet (new copy or fresh unzip). `uv pip list` printed a notice
-to stderr, and Windows PowerShell 5.1 treated it as a fatal error. Fixed in Fase 6.3: update
-`install_and_run.ps1` and run `install_and_run.bat` again.
-
-When editing the installer: call native commands whose stderr must be hidden through
-`Invoke-Quiet`, and give every `uv pip` command `--python $VenvPython`.
-`tests/test_installer_script.py` checks both.
-
-## Manual install
+Jika `uv`, Node.js/npm, FFmpeg (`ffmpeg` dan `ffprobe`), dan driver NVIDIA sudah tersedia, jalankan dari root repo:
 
 ```powershell
-winget install astral-sh.uv OpenJS.NodeJS.LTS Gyan.FFmpeg
-uv sync --group gpu
-cd frontend; npm ci; npm run build; cd ..
-uv run neme-anima tags fetch
-uv run neme-anima ui
+uv sync --locked --group gpu
+cd frontend
+npm.cmd ci
+npm.cmd run build
+cd ..
+uv run --no-sync neme-anima doctor
+uv run --no-sync neme-anima tags fetch
+uv run --no-sync neme-anima ui
 ```
 
-First run downloads about 2.8 GB of weights (anime YOLOv8 person + face, CCIP, isnetis/anime-seg, WD14 with embeddings, CLIP base) to `%USERPROFILE%\.cache\huggingface\hub\`.
+Di Bash, ganti `npm.cmd` dengan `npm`. Build menulis aset ke `src/neme_anima/server/static/`, yang disajikan oleh FastAPI. Jika menggunakan Linux, instalasi manual menghindari langkah lama di [`install_and_run.sh`](install_and_run.sh), yang juga menyiapkan diffusion-pipe dan bobot Training walaupun Training tidak aktif di aplikasi ini.
 
-### Windows notes
+## Proyek pertama
 
-- If ffmpeg is installed but not found, open a new terminal, or set `NEME_FFMPEG_DIR` to the folder containing `ffmpeg.exe` and `ffprobe.exe`.
-- Paths can be pasted as `C:\Users\me\ep01.mkv`, `C:/...`, `"quoted"`, `file:///C:/...` or a UNC share (`\\nas\anime\ep01.mkv`).
-- The project pins PyTorch 2.9+ with CUDA 13 (`pytorch-cu130` index) and `onnxruntime-gpu` 1.32+ (also CUDA 13), so both share one set of CUDA DLLs and Blackwell (sm_120) kernels are present. `uv.lock` is generated by the first `uv sync`.
-- Run `doctor.bat` (or `uv run --no-sync neme-anima doctor`) to self-test pyarrow/parquet, ONNX Runtime GPU, PyTorch CUDA and a real GPU inference. The installer runs it and repairs the usual problems (CUDA runtime wheels via the `cuda-libs` group, pyarrow reinstall) automatically.
-- Tracking runs on the built-in `ByteTrackCore` (NumPy + SciPy, `src/neme_anima/bytetrack.py`); `supervision` is no longer a dependency, so the old `FutureWarning` about ByteTrack and the `supervision<0.31` pin are gone. `NEME_TRACK_LEGACY_FPS=1` restores the v4 tracker frame-rate scaling for A/B comparison. Errors of background jobs are also printed in the console, not only written to `~/.neme-anima/logs/neme-anima.log`.
-- `ImportError: Unable to find a usable engine ... pyarrow` or `pyarrow requires NumPy 2.0 or newer`: dghs-imgutils needs numpy<2, and pyarrow 26+ refuses numpy 1.x, so `pyproject.toml` pins `numpy<2` and `pyarrow<26`. pyarrow is also imported first at start-up, `doctor` shows the real import error, and if parquet still cannot be used the per-video cache falls back to a pickle file instead of aborting the run.
-- Project state lives in `%USERPROFILE%\.neme-anima\` (set `NEME_STATE_DIR` to move it).
+### 1. Buat proyek dan tambahkan sumber
 
-## CLI
+1. Klik **+ → New project**. Masukkan nama dan path absolut ke **folder yang belum ada**, misalnya `D:\neme-projects\megumin`, di luar folder aplikasi. **Open existing** dipakai untuk membuka folder yang sudah memiliki `project.json`.
+2. Buka **Sources → Add videos from folder…** dan tempel path folder video. Berkas seperti MKV, MP4, dan WebM dibaca dari lokasi asalnya. Untuk menambahkan video yang baru masuk ke folder yang sama, klik **Reimport**. Pakai nama dasar yang berbeda untuk setiap video dalam satu proyek, karena cache dan hasil menggunakan nama video tanpa ekstensi.
+3. Pilih karakter, lalu unggah gambar melalui **Drop reference images here**. Referensi dipakai sebagai contoh identitas karakter dan disalin ke dalam proyek. Untuk proyek multi-karakter, pilih masing-masing karakter sebelum mengunggah referensinya. Referensi dapat dikecualikan per video.
+4. Opsional: buka editor segmen dari baris video jika hanya ingin memproses rentang waktu tertentu. Tanpa segmen khusus, seluruh video diproses.
+
+![Tab Sources](docs/neme-anima_extract.png)
+
+### 2. Ekstrak dan periksa hasil
+
+Klik **Extract** pada satu video pendek dulu. Pipeline mencari batas adegan (PySceneDetect), mendeteksi orang (YOLO), menghubungkan deteksi antar-frame menjadi *tracklet* (ByteTrack), lalu mencocokkannya dengan referensi (CCIP). Pipeline memilih frame, membuat crop otomatis dengan latar asli (sisi terpanjang 1024 piksel secara bawaan), lalu menyaring duplikat yang berdekatan sebelum tagging WD14.
+
+Dengan **Pause before tagging** (bawaan: ON), antrean web berhenti setelah hasil tersimpan. Buka **Frames**, buang gambar yang tidak diperlukan, lalu klik tombol kuning **Paused — resume** pada panel progres video. Tanpa referensi aktif, hasil tidak masuk ke **Matched**; deteksi yang lolos pemeriksaan kualitas dapat dipakai untuk pengelompokan karakter lewat `project cluster`. Biarkan **Auto-delete rejected frames** OFF jika hasil tak cocok itu masih ingin diperiksa atau dikelompokkan.
+
+| Tombol | Kapan dipakai |
+| --- | --- |
+| **Extract** | Pemindaian pertama, run terputus, atau setelah mengubah segmen, decoder, atau pengaturan Scene/Detection/Tracking. Ini membangun ulang cache pemindaian. |
+| **Re-process** | Setelah mengubah referensi, ambang identifikasi, pemilihan frame, crop otomatis, dedup, atau tagging. Ini memakai ulang hasil pemindaian. Jika cache berstatus *stale*, jalankan **Extract** agar perubahan yang memengaruhi pemindaian ikut diterapkan. |
+| **Extract pending** | Memproses batch video baru, belum tuntas, atau perlu pemindaian ulang. **Re-process all** memakai cache video yang sudah diproses. **Extract all from scratch** memindai ulang semua video yang memenuhi syarat. |
+
+**Perhatian:** Extract dan Re-process dapat menghapus dan membangun ulang frame terpilih beserta caption atau crop manual dari run sebelumnya. Baca konfirmasi pada Web UI dan ekspor hasil yang sudah dikurasi sebelum menjalankan ulang.
+
+### 3. Kurasi dan ekspor
+
+| Tampilan | Isi dan tindakan |
+| --- | --- |
+| **Matched** | Frame yang cocok dengan karakter referensi, serta gambar yang ditambahkan ke dataset. Gunakan filter karakter, sumber, atau tag. Buka gambar untuk mengedit tag dan deskripsi, atau seret gambar dari komputer untuk menambahkannya. Frame dapat dipindahkan atau ditambahkan ke karakter lain. |
+| **Discovered** | Deteksi tak cocok yang dikelompokkan oleh `project cluster`. Tinjau **Not clustered**, beri nama, gabungkan, atau pindahkan anggota cluster. |
+| **Low quality** | Deteksi tak cocok yang gagal pemeriksaan kualitas, misalnya kotaknya terlalu kecil atau rasio gambarnya terlalu ekstrem. Tinjau hasil sebelum menghapusnya. |
+
+- **Full frame** memperlihatkan frame video asal dan kotak deteksinya jika gambar utuh tersedia. Tombol ini tersedia pada pratinjau dan bukan mode crop manual.
+- Di grid **Matched**, klik gambar untuk membuka pratinjau; gunakan Shift-klik untuk rentang, Ctrl-klik untuk memilih beberapa, `A` untuk semua, dan `Esc` untuk membatalkan pilihan. **`D` meminta konfirmasi penghapusan**. Tekan `?` untuk melihat pintasan.
+- **Tag** menjalankan WD14 pada pilihan. **Describe** membuat ulang deskripsi jika model LLM sudah dipilih. Gunakan **Regex** untuk ganti tag massal dengan pratinjau.
+- Pilih gambar, lalu klik **Export** untuk mengunduh ZIP. Setiap contoh berisi `.png` dan `.txt` dengan nama dasar sama. Baris pertama `.txt` berisi tag Danbooru dipisahkan koma; baris kedua, jika ada, berisi deskripsi. Ekstrak ZIP dan arahkan trainer eksternal ke folder hasilnya.
+
+![Tab Frames](docs/neme-anima_frames.png)
+
+## Crop manual
+
+**Default: OFF**, termasuk untuk proyek lama yang belum pernah menyimpan opsi ini.
+
+1. Buka **Settings → Workflow → Manual crop**, nyalakan sakelar, lalu klik **Save**.
+2. Di **Frames → Matched**, buka gambar. Geser kotak atau tarik pegangannya. Agar dapat disimpan dari UI, sisi terpendek harus minimal 512 piksel dan rasio lebar:tinggi harus 0,5–2,0.
+3. Setelah kotak berubah, klik tombol **Save crop** (ikon centang) atau tekan `Enter`. Crop disimpan sebagai `<nama>_crop.png` dengan koordinat di `<nama>.crop.json`. Crop ulang mengganti hasil untuk gambar itu. PNG dasar dan caption tetap disimpan; grid dan ekspor memakai piksel crop bila hasilnya tersedia.
+
+Matikan sakelar dan klik **Save** untuk menonaktifkan editor serta penyimpanan crop baru. Crop lama tetap tersedia. Sakelar ini mengatur **crop manual**; ukuran dan padding crop otomatis saat ekstraksi tetap diatur di bagian **Crop** pada Settings.
+
+## Pengaturan proyek dan default
+
+### Menyimpan pengaturan proyek yang sedang dibuka
+
+Ubah nilai di **Settings**, lalu klik **Save** sampai status berubah dari **Unsaved changes** menjadi **All changes saved**. Nilai tersimpan di `project.json` dan dimuat kembali setelah aplikasi dimulai ulang. Aplikasi meminta konfirmasi jika Anda mencoba berpindah tab atau proyek dengan perubahan yang belum disimpan.
+
+Field ambang yang kosong memakai nilai bawaan aplikasi, yang ditampilkan sebagai teks petunjuk. **Reset** mengosongkan override untuk satu bagian; **Reset thresholds** mengosongkan semua override di proyek ini. Klik **Save** agar reset berlaku. Untuk melihat nilai bawaan lengkap, buka [`config.py`](src/neme_anima/config.py).
+
+### Memakai pengaturan yang sama di proyek baru
+
+1. Dari proyek yang parameternya sudah cocok, klik **Save**.
+2. Klik **Use saved thresholds as defaults** pada bagian **Threshold defaults for new projects**.
+3. Proyek baru yang dibuat lewat UI atau `project create` akan menerima salinan override ambang dan blacklist tag. Salinan berlaku pada instalasi yang memakai direktori state yang sama. Nama, sumber, referensi, sakelar Workflow, dan konfigurasi LLM tetap per proyek.
+4. **Clear custom defaults** membuat proyek berikutnya kembali memakai nilai bawaan. Proyek yang sudah dibuat atau didaftarkan lewat **Open existing** tetap memakai pengaturannya sendiri.
+
+Pengaturan yang ditetapkan sebagai default ikut disalin apa adanya. Contohnya, menonaktifkan `dedup.move_to_rejected` berarti duplikat dapat langsung dihapus pada proyek baru juga. Uji nilai ambang pada satu video terlebih dahulu sebelum menggunakannya sebagai default.
+
+### Opsi lain di Settings
+
+- **Pause before tagging** (ON): beri waktu untuk meninjau frame sebelum WD14 pada antrean web.
+- **Auto-delete rejected frames** (OFF): hapus hasil di `output/rejected/` setelah video selesai; `review/low_quality/` terpisah.
+- **Tag autocomplete** (ON): saran dari daftar Danbooru. **Blacklist tags** menyaring tag yang ditulis pada tagging berikutnya. Caption lama tidak diedit otomatis.
+- **LLM image description** (OFF): masukkan URL server visi kompatibel OpenAI, misalnya `http://localhost:1234` untuk LM Studio. Klik **Discover models**, pilih model visi, aktifkan **Enable LLM tagging**, lalu **Save**. Jika memakai endpoint jarak jauh, gambar dikirim ke layanan tersebut. API key disimpan di `project.json`; jangan sertakan berkas itu tanpa menghapus kredensial saat berbagi proyek.
+
+## Lokasi data
+
+```text
+megumin/
+├── project.json                # video, referensi, karakter, dan pengaturan yang disimpan
+├── refs/                       # salinan gambar referensi untuk proyek
+├── database/
+│   ├── project.sqlite          # indeks frame/deteksi dan data kurasi cluster
+│   ├── clusters.json           # jurnal cluster; dipakai oleh cluster-restore
+│   └── features/               # fitur CCIP per video jika tersedia
+└── output/
+    ├── kept/                   # frame dataset, caption .txt, dan crop manual jika ada
+    ├── rejected/               # deteksi tak cocok dan duplikat yang dipertahankan
+    ├── review/low_quality/     # deteksi tak cocok yang gagal pemeriksaan kualitas
+    ├── full_frames/<video>/    # frame video utuh yang disimpan
+    ├── discovered/             # hasil pengelompokan yang ditulis ke folder
+    ├── cache/<video>/          # hasil scan dan penanda status ekstraksi
+    ├── metadata.jsonl          # metadata hasil pemrosesan
+    └── perf_runs.jsonl         # pengukuran performa per run
+```
+
+Subfolder tertentu baru dibuat setelah fiturnya digunakan. Untuk mengatur penyimpanan frame utuh, ubah `thresholds_overrides.output.full_frames` di `project.json` saat proyek tidak sedang diproses: `selected` (bawaan) menyimpan frame utuh untuk hasil terpilih, `kept` hanya untuk hasil yang cocok, dan `off` mematikan ekspor frame utuh. Untuk cadangan, simpan folder proyek dan video sumber yang masih diperlukan.
+
+State lokal berada di `%USERPROFILE%\.neme-anima\` pada Windows atau `~/.neme-anima/` pada Linux. Di sana ada `db.sqlite` (daftar proyek dan default ambang untuk proyek baru), daftar tag, serta `logs/`. `NEME_STATE_DIR` mengubah lokasi state; gunakan nilai yang sama untuk CLI dan server agar keduanya melihat proyek dan default yang sama.
+
+## Perintah terminal
+
+Jalankan dari root repo setelah instalasi. Path di bawah hanya contoh; sesuaikan dengan komputer Anda.
 
 ```powershell
-uv run neme-anima project create D:\neme-projects\megumin --name megumin
-uv run neme-anima project add-ref D:\neme-projects\megumin D:\refs\portrait.png
-uv run neme-anima project add-video D:\neme-projects\megumin D:\video\ep01.mkv
-uv run neme-anima project extract D:\neme-projects\megumin
+uv run --no-sync neme-anima project create "D:\neme-projects\megumin" --name "Megumin"
+uv run --no-sync neme-anima project add-ref "D:\neme-projects\megumin" "D:\refs\portrait.png"
+uv run --no-sync neme-anima project add-video "D:\neme-projects\megumin" "D:\videos\ep01.mkv"
+uv run --no-sync neme-anima project extract "D:\neme-projects\megumin" --video ep01
+uv run --no-sync neme-anima project rerun "D:\neme-projects\megumin" --video ep01
 ```
 
-`project create` also adds the project to the UI's project list (`%USERPROFILE%\.neme-anima\db.sqlite`, or `$NEME_STATE_DIR`).
-A project that exists on disk but is missing in the UI (made by an older version, or moved) is added with:
+`--video` memakai nama berkas tanpa ekstensi. `extract` tanpa `--video` memproses semua sumber; `rerun` membutuhkan `--video` dan cache. CLI tidak menunggu tombol **Paused — resume** dari Web UI.
+
+| Perintah setelah `neme-anima` | Kegunaan |
+| --- | --- |
+| `project list` / `project register <folder>` | Lihat daftar proyek lokal atau daftarkan folder dengan `project.json`. Nama folder menjadi slug; dua folder yang masih aktif tidak boleh memiliki slug yang sama. |
+| `project move <folder-lama> <folder-baru>` | Pindah proyek dan perbarui path internal. Dalam satu drive folder dipindahkan; lintas drive folder disalin dan folder asli dipertahankan. |
+| `project cluster <folder>` | Usulkan kelompok dari deteksi tak cocok. Untuk menimpa kelompok yang telah diberi nama atau digabung, gunakan `--discard-edits`; cadangan dibuat sebelum perubahan. |
+| `project cluster-sync`, `cluster-restore`, `cluster-undo` | Sinkronkan folder hasil, pulihkan jurnal `clusters.json`, atau batalkan edit cluster. Masing-masing menerima path folder proyek. |
+| `project db-rebuild`, `quality-report`, `quality-calibrate` | Bangun ulang indeks, lihat distribusi ketajaman, atau buat lembar kontak HTML. Masing-masing menerima path folder proyek. |
+| `project perf`, `project golden` | Baca profil performa dan bandingkan akurasi dengan label manual. Contohnya ada di [panduan performa](docs/PERFORMANCE.md). |
+
+Gunakan `uv run --no-sync neme-anima --help`, `project --help`, atau `project <perintah> --help` untuk melihat argumen lengkap. Analisis debug dan pengukuran fase lama tersedia di [catatan roadmap](docs/ANALISIS_DAN_ROADMAP.md).
+
+## Pemecahan masalah
+
+| Gejala | Langkah awal |
+| --- | --- |
+| Browser tidak terbuka atau port 9999 dipakai | Buka `http://127.0.0.1:9999` secara manual, atau jalankan `.\start.bat --port 10000` dan buka port tersebut. |
+| Halaman kosong atau UI lama masih tampil | Hentikan server, jalankan ulang installer atau `npm.cmd run build` dari `frontend/`, lalu mulai server dan muat ulang halaman. |
+| `ffmpeg` tidak ditemukan atau video dengan spasi sulit ditambahkan | Untuk FFmpeg, buka terminal baru atau atur `NEME_FFMPEG_DIR` ke folder kedua executable. Untuk video, tempel path filesystem seperti `D:\Videos\Episode 01.mkv` daripada URL `file://`. |
+| Error CUDA, ONNX Runtime, atau PyArrow | Jalankan `.\doctor.bat`. Cek diagnosis driver, VC++ runtime, provider CUDA, dan NumPy/PyArrow. Installer Windows mencoba memperbaiki runtime CUDA dan konflik dependensi yang dikenali. |
+| Job lama berhenti atau batch tidak lanjut | Periksa tombol **Paused — resume** dan status antrean. Untuk job gagal, lihat terminal dan `logs/neme-anima.log` di direktori state. Status *interrupted* menandai run yang belum selesai. |
+| Daftar tag kosong | Jalankan `uv run --no-sync neme-anima tags fetch`, lalu muat ulang halaman. |
+
+Decoder bawaan adalah **OpenCV**. Untuk menguji Decord, jalankan `uv run --no-sync neme-anima project extract <folder> --decoder decord` (`rerun` dan `ui` juga mendukung opsi ini). Untuk satu sesi PowerShell, gunakan `$env:NEME_DECODER = "decord"`. Bila decoder gagal membuka video atau membaca frame, aplikasi mencoba decoder lain sekali dan mencatatnya ke log. `NEME_DECODER_FALLBACK=0` menonaktifkan fallback. Setelah mengganti decoder, gunakan **Extract** untuk membuat ulang cache pemindaian.
+
+## Pengembangan dan pengujian
+
+Pemeriksaan terfokus di bawah bisa dijalankan tanpa bobot model atau GPU:
 
 ```powershell
-uv run neme-anima project register D:\neme-projects\megumin   # then refresh the UI page
-uv run neme-anima project list                                  # what the UI sees, and whether each folder still exists
+uv sync --locked --group dev
+uv run --no-sync pytest tests/server/test_api_projects.py tests/server/test_api_frames.py tests/test_cli_registry.py
+cd frontend
+npm.cmd ci
+npm.cmd test
+npm.cmd run build
 ```
 
-The project folder name is its slug, so two projects with the same folder name cannot both be listed; `create`/`register` (and the UI) refuse the second.
+Konfigurasi CI ada di [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Suite Python penuh dan `npx.cmd svelte-check --tsconfig ./tsconfig.json` masih melaporkan kegagalan dari kode/tes Training lama; beberapa pengujian ekstraksi juga memerlukan dependensi grup `gpu` dan bobot model.
 
-Keep projects **outside the program folder** (replacing or re-installing the program would destroy them); `create`/`register` refuse such a folder (`NEME_ALLOW_PROJECT_IN_CODE=1` overrides). To move an existing project and fix the absolute paths saved in `project.json`:
-
-```powershell
-uv run neme-anima project move D:\old\megumin D:\neme-projects\megumin   # same drive: rename; other drive: copy, original kept
-```
-
-Project folder layout:
-
-```
-megumin\
-  project.json
-  refs\
-  database\
-    project.sqlite    SQLite (WAL): index of episodes / frames / detections (derived; `project db-rebuild`)
-                      + discovered clusters (authoritative: renames/merges made in the UI live here)
-    clusters.json     journal of the clusters (names, members); `project cluster-restore` reads it back
-    quality_sheet.html  from `project quality-calibrate`
-  output\
-    kept\             ep01__s003_t012_f000847.png + .txt
-    rejected\         unmatched crops that passed the quality gate
-    review\low_quality\   unmatched crops that failed it (too small, odd aspect); never deleted
-    full_frames\ep01\     ep01__F00000848.png: the un-cropped source frame, once per frame (1-based number)
-    metadata.jsonl
-    perf_runs.jsonl   one profiling record per run (NEME_PROFILE=0 disables)
-    cache\<stem>\     scenes.parquet, tracklets.parquet
-```
-
-Discovered clusters (people matching no reference), Fase 4-6:
-
-```powershell
-uv run neme-anima project cluster D:\neme-projects\megumin                  # propose clusters (needs no references)
-#   ... then rename / merge / move tracklets in the UI: Frames > Discovered
-uv run neme-anima project cluster-sync D:\neme-projects\megumin             # recreate output\discovered from the database
-uv run neme-anima project cluster-restore D:\neme-projects\megumin          # reload clusters.json after losing the database
-uv run neme-anima project cluster-eval D:\neme-projects\megumin --labels-from-ui   # score link thresholds against YOUR curation
-uv run neme-anima project quality-calibrate D:\neme-projects\megumin        # contact sheet to pick quality.min_edge_sharpness
-```
-
-`project cluster` refuses to overwrite clusters you renamed or merged unless you pass `--discard-edits` (a backup is written first).
-
-Phase 3 helpers: `neme-anima project db-rebuild <project>` (re-index after editing in the UI),
-`neme-anima project quality-report <project>` (edge-sharpness distribution per status, to choose
-`quality.min_edge_sharpness`), and `output.full_frames` = `off` / `kept` / `selected` in the project thresholds.
-
-Re-run with new thresholds (skips detection + tracking):
-
-```powershell
-uv run neme-anima project rerun D:\neme-projects\megumin --video ep01
-```
-
-Timing / resource summary and accuracy against a hand-labelled episode (see `docs/PERFORMANCE.md`):
-
-```powershell
-uv run neme-anima project perf D:\neme-projects\megumin
-uv run neme-anima project golden D:\neme-projects\megumin --video ep01 --export golden_ep01.json
-uv run neme-anima project golden D:\neme-projects\megumin --video ep01 --labels golden_ep01.json
-```
-
-## Web UI
-
-`uv run neme-anima ui` (or `start.bat`) serves on `127.0.0.1:9999` and opens the browser. Tabs: Sources, Frames, Settings. The project dialog has **New project** and **Open existing** (a folder that already holds `project.json`).
-
-### Sources
-
-Add MKV/MP4 videos and reference images.
-
-![Sources tab](docs/neme-anima_extract.png)
-
-### Frames
-
-A category bar at the top switches the view:
-
-- **Matched**: crops routed to your reference characters (the grid below).
-- **Discovered**: people who matched no reference, grouped into clusters. Rename a cluster, tick two or more to merge them (the first ticked survives), select crops to move them to another or a new cluster, dissolve a cluster, delete junk crops. Edits are stored in the project database; if two clusters show up in the same frame the merge asks for confirmation. **Not clustered** lists crops no cluster contains.
-- **Low quality**: crops the quality gate set aside (too small, cut off, or too blurry once `quality.min_edge_sharpness` is set). Sort by sharpness, delete selected or all; the gate itself never deletes.
-- **Full frame**: every crop tile has a *Full frame* button (also in the full-size view of a matched frame) showing the whole source frame with the crop outlined. Full frames exist when `output.full_frames` is `selected` (default) or `kept`.
-
-Matched-grid features:
-
-- Add or remove images from the dataset (drag and drop).
-- Edit tags inline by clicking a pill; edit the natural-language description in the same panel.
-- Search across the dataset by tag.
-- Bulk-edit tags with regex replace, with live preview.
-- Re-crop any image.
-- Filter by character with the chips at the top. Move a frame to a different character or also-assign it to a second character.
-
-Selection: shift-click ranges, ctrl-click multi-toggle, `A` select all, `D` / `Esc` deselect. Hover a thumbnail for the tag overlay.
-
-![Frames tab](docs/neme-anima_frames.png)
-
-### Settings
-
-Per-project threshold overrides (frame stride, identification distance, crop padding, etc.) and the optional LLM captioner.
-
-Project state lives in the project folder. The only server-side file is `%USERPROFILE%\.neme-anima\db.sqlite` (project registry).
-
-## Development
-
-```powershell
-uv sync --group dev
-uv run pytest -m "not gpu"
-cd frontend; npm test
-```
-
-
-## Decoder video
-
-Default: **opencv**. Ganti tanpa mengubah kode:
-
-- Per perintah: `neme-anima project extract <proyek> --decoder decord` (juga `rerun`, `ui`).
-- Permanen (Windows): `setx NEME_DECODER decord`, lalu buka terminal baru. Nilai: `opencv`, `decord`, `auto` (= opencv).
-- Bila decoder gagal membuka video atau membaca frame, decoder lain mengambil alih satu kali dan peralihan dicatat sebagai WARNING dengan traceback lengkap (`neme-anima.log`). `NEME_DECODER_FALLBACK=0` mematikannya.
-- `neme-anima doctor` menguji kedua decoder pada klip sintetis. Satu proyek sebaiknya satu decoder: mengganti decoder membuat cache lama `stale`.
+Lisensi: [MIT](LICENSE).

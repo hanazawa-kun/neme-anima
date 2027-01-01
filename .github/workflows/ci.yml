@@ -35,7 +35,7 @@ jobs:
       - name: Install dependencies (dev only, no GPU group)
         run: uv sync --group dev
 
-      # Skip test modules that need GPU-group deps (imgutils, supervision) at
+      # Skip test modules that need GPU-group deps such as imgutils at
       # runtime — their GPU-marked tests cannot run on a CPU runner anyway,
       # and the unit tests in these files exercise the wrapped library code
       # directly. Everything else, minus tests marked `gpu`, runs here.

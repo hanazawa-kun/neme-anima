@@ -1,5 +1,9 @@
 # Analisis, perbaikan, dan roadmap (Windows 11)
 
+Panduan penggunaan terkini ada di [README](../README.md). Dokumen ini menyimpan temuan rekayasa dan pengukuran Fase 0–6; angka performa lama bukan jaminan hasil pada checkout atau mesin lain.
+
+**Status checkout ini:** instalasi Windows memakai PyTorch dan ONNX Runtime CUDA 13; `uv.lock` mengikuti manifest. Alur aktifnya **Sources → Frames → Export**. Crop manual bersifat opt-in, dan override ambang untuk proyek baru dapat disimpan secara eksplisit dari **Settings**. Tab dan API Training lama tidak aktif. Detail perubahan ada di [CHANGELOG](../CHANGELOG.md).
+
 ## 1. Akar masalah yang terverifikasi di kode
 
 | # | Gejala | Penyebab | Perbaikan |
@@ -9,7 +13,7 @@
 | 3 | Ekspor lama | DEFLATE pada PNG, zip di RAM, `async def` memblokir event loop, `Blob` di browser | `ZIP_STORED`, thread, file temp, `export-prepare` + unduh native |
 | 4 | Error diam-diam | `except: pass` di scene detection; cancel tak dibaca; 1 tracklet gagal = run batal; ref rusak dibuang tanpa alasan; `metadata.jsonl` terpotong merusak semua listing | Semua dilaporkan: log, `output/errors.log`, ringkasan stage, `errors[]` di API; cancel nyata; metadata tahan crash |
 | 5 | Risiko GPU/driver | imgutils membuka sesi ONNX dengan opsi CUDA default (arena kNextPowerOfTwo, cuDNN EXHAUSTIVE, tanpa batas VRAM) dan menambah CPU fallback tanpa peringatan; banyak thread ke satu sesi; decord 0.6.0 per-thread | Opsi konservatif + batas VRAM, semaphore inferensi (`NEME_GPU_CONCURRENCY`, default 2), peringatan keras jika jatuh ke CPU (`NEME_REQUIRE_GPU=1` = error), worker default lebih kecil, `NEME_SAFE_MODE=1`, fallback decoder OpenCV |
-| 6 | `uv.lock` usang | Lock: torch 2.6.0+cu124; pyproject: torch>=2.7 cu128 (Blackwell/RTX 5090 butuh cu128) | `doctor` memeriksa arch GPU vs build torch. **Jalankan `uv lock` lalu `uv sync --group gpu`** |
+| 6 | `uv.lock` usang pada audit awal | Versi CUDA pada lockfile dan manifest berbeda | Lockfile sekarang disinkronkan dengan manifest CUDA 13. `doctor` memeriksa build dan provider GPU; `uv lock --check` memeriksa sinkronisasi sebelum mengubah dependensi. |
 | 7 | Dedup boros memori | `triu_indices(...).tolist()` = O(N²) list Python | Hanya pasangan yang lolos ambang dimaterialisasi; tes setara brute-force |
 
 ## 2. Soal BSOD
@@ -19,7 +23,7 @@ Proses Python tidak bisa menyebabkan BSOD langsung. Penyebabnya driver (mis. `nv
 Cara menentukan penyebab sebenarnya:
 
 1. Baca minidump di `C:\Windows\Minidump` (WinDbg `!analyze -v` atau BlueScreenView) → catat kode bugcheck.
-2. Jalankan sekali dengan `set NEME_SAFE_MODE=1`. Jika BSOD hilang → pola paralelisme; naikkan bertahap (`NEME_GPU_CONCURRENCY`, `NEME_*_WORKERS`).
+2. Jalankan sekali dengan `$env:NEME_SAFE_MODE = "1"` di PowerShell (`set NEME_SAFE_MODE=1` di Command Prompt). Jika BSOD tidak muncul lagi, uji paralelisme secara bertahap (`NEME_GPU_CONCURRENCY`, `NEME_*_WORKERS`); perubahan itu saja tidak membuktikan penyebabnya.
 3. Jika tetap BSOD → curigai hardware/driver: matikan XMP/EXPO (4 DIMM DDR5 sering tak stabil di kecepatan XMP), MemTest86, uji stres GPU, cek konektor 12V-2x6/PSU, update BIOS dan driver NVIDIA.
 4. Setelah crash, lihat `%USERPROFILE%\.neme-anima\logs\` (`faulthandler.log`, `neme-anima.log`): menunjukkan frame Python terakhir (decoder vs GPU).
 
@@ -46,29 +50,22 @@ Cara menentukan penyebab sebenarnya:
 | `NEME_ALLOW_PROJECT_IN_CODE` | off | `1` = izinkan proyek di dalam folder program (Fase 6 menolaknya secara bawaan) |
 | `NEME_SCENE_WORKERS` | auto | Jumlah proses pemindai scene; hasil identik untuk 1-8 worker pada klip sintetis |
 
-## 4. Kritik dan saran versi berikutnya
+## 4. Status usulan dari audit awal
 
-- **Bottleneck terbesar adalah GPU yang menganggur, bukan CPU/SSD.** WD14 EVA02-Large dijalankan batch=1; pre-processing + inferensi batch (mis. 16–32) akan jauh lebih berguna daripada menambah thread. Hal yang sama untuk CCIP per tracklet.
-- **Jalankan pipeline di subprocess** (bukan thread di server): crash native tidak mematikan UI, cancel = kill proses, VRAM pasti bebas setelah selesai.
-- **Checkpoint/resume per stage** supaya BSOD tidak mengulang dari awal (cache parquet sudah ada untuk scene/tracklet; tambahkan untuk identify/tag).
-- **Preflight di UI**: tampilkan hasil `doctor` (arch GPU, provider aktif, VC++, lock) sebelum job dimulai.
-- **Dedup berbasis jendela**: hitung jarak hanya untuk crop dalam `lookback_frames`, bukan matriks N×N.
-- **Cache `Project.load`** (mtime) untuk endpoint non-gambar; pagination listing di sisi server dengan indeks, bukan scan penuh tiap request.
-- **Virtualisasi grid** (render hanya yang terlihat) + prefetch thumbnail.
-- **CI Windows** + tes dengan path ber-backslash/UNC/Unicode; jaga `uv.lock` sinkron (`uv lock --check` di CI).
-- **Fallback decoder yang bisa dipilih di UI**, dan laporan "frame gagal dibaca" per video.
-- QoL: drag-drop folder ref, preview crop sebelum menyimpan, undo hapus frame (ke recycle bin), estimasi waktu per stage berdasarkan throughput nyata, tombol "buka folder project" di Explorer.
+- **Sudah ada:** batching YOLO/WD14, dedup dengan `lookback_frames`, fallback decoder yang tercatat di log, serta CI yang menargetkan Windows dan Linux. Cache scene/tracklet bisa dipakai ulang; run terputus ditandai pada sumber.
+- **Sebagian:** `project extract` menggunakan supervisor subprocess; antrean ekstraksi Web UI masih berjalan di proses server. `doctor` tersedia lewat CLI dan installer, tanpa panel preflight di Web UI.
+- **Masih terbuka:** checkpoint di tengah identify/tag, perbaikan tes dan modul Training yang sudah tidak terhubung, dan pengukuran terhadap baseline terbaru sebelum mengubah paralelisme atau cara grid memuat frame.
 
-## 5. Yang belum diverifikasi
+## 5. Batas verifikasi pada audit awal
 
 - Profiler Fase 0 (`perf.py`) diuji tanpa GPU dan tanpa Windows: jalur `psapi`/`GetSystemTimes`/`nvidia-smi` belum pernah berjalan di PC Anda (perintah cek ada di `docs/PERFORMANCE.md`).
 - Perilaku sebenarnya di RTX 5090 + driver Anda (sandbox tidak punya GPU/Windows). Perubahan GPU diuji dengan modul tiruan, bukan CUDA sungguhan.
 - Opsi provider CUDA mengikuti dokumentasi ONNX Runtime; jika versi ORT Anda menolak salah satunya, sesi gagal dibuat dengan pesan error eksplisit (bukan diam). Beri tahu saya pesan persisnya.
 - 10 tes yang memerlukan bobot model (HuggingFace) tidak bisa dijalankan di sandbox offline; (Fase 2: `supervision` tidak lagi dipakai, jadi `test_track.py` tidak bergantung pada versinya.)
 
-## 6. Roadmap refactor v5: status dan TODO versi berikutnya
+## 6. Status historis refactor v5
 
-Acuan: `master_plan_refactor_workflow_arsitektur_neme_anima_v5_8.md` (Fase 0-6 selesai di kode; verifikasi PC target tersisa). Rincian perubahan: `CHANGELOG.md`.
+Acuan historis: Master Plan v5.8, yang tidak disertakan di repo ini. Rincian perubahan yang dapat dibaca di repo ada di [CHANGELOG](../CHANGELOG.md).
 
 | Fase | Status |
 |------|--------|

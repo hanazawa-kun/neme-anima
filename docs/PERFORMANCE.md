@@ -1,5 +1,7 @@
 # Performance & onnxruntime fix notes
 
+For setup and first-run steps, start with the [README](../README.md). The measurements below describe specific historical runs and hardware. For a current comparison, use the same input, references, segments, decoder, and saved project thresholds. Use **Extract** for scan performance; **Re-process** reuses the scene/tracklet cache.
+
 ## onnxruntime "DLL initialization routine failed"
 - `_winenv.ensure_onnxruntime()` imports onnxruntime first, on the main thread, uses ORT's own
   `preload_dlls()` and no longer prepends `torch\lib` to PATH. On failure it prints a diagnosis
@@ -21,16 +23,16 @@
 Worker counts are auto (0) or set via project thresholds `perf.*` or env `NEME_SCENE_WORKERS`,
 `NEME_DETECT_WORKERS`, `NEME_IDENTIFY_WORKERS`, `NEME_TAG_WORKERS`.
 
-## Hardening (lihat docs/ANALISIS_DAN_ROADMAP.md)
+## Hardening (lihat [catatan roadmap](ANALISIS_DAN_ROADMAP.md))
 Worker default kini konservatif (20 thread -> scene 6, detect 4, identify 6, tag 3); inferensi ONNX dibatasi
 `NEME_GPU_CONCURRENCY` (default 2); `NEME_SAFE_MODE=1` memaksa semuanya serial. Thumbnail/ekspor/PNG dipercepat
 (JPEG cache, ZIP_STORED, PNG compress_level=1).
 
-## Phase 1 switches (setting the batch sizes to 1 restores the v4 call pattern)
+## Pipeline environment switches (batch size 1 restores the v4 call pattern)
 | Env | Default | Effect |
 |---|---|---|
 | `NEME_DETECT_BATCH` | 16 | Frames per YOLO person forward pass, one shared session. `1` = v4. |
-| `NEME_TAG_BATCH` | 16 | Images per WD14 forward pass. `1` = v4. Forced to 1 while LLM captions are on. |
+| `NEME_TAG_BATCH` | 8 | Images per WD14 forward pass. `1` = v4. Tagging with LLM captions uses single-image calls. |
 | `NEME_CCIP_PAIRWISE` | off | `1` = CCIP metric network per pair as in v4 (the default makes one call per tracklet and character). |
 | `NEME_ORT_INTRA_THREADS` | unset | Cap ONNX Runtime CPU threads per GPU session. |
 | `NEME_ORT_NO_SPIN` | off | `1` = idle ORT threads sleep instead of busy-waiting. |
@@ -44,9 +46,10 @@ CLI `project extract` keeps the models loaded between episodes and releases them
 Batching falls back to one-frame calls (with a log warning) if the model has a fixed batch size or imgutils internals changed.
 `neme-anima doctor` prints the effective batch sizes and checks the CCIP batched metric against the per-pair one.
 
-A/B procedure: same project, same episodes, change ONE variable, run twice and keep the second run, compare `project perf`
-(`detect`/`identify` seconds, `cores`, `GPU%`, VRAM) and `project golden` (TP/FP/FN). The `NEME_*` env is stored in each
-`perf_runs.jsonl` record, so the table you pasted is always traceable to its settings.
+A/B procedure: back up curated output (or use a separate benchmark project), keep the same input and references,
+change one variable, run each configuration twice and compare the second runs. `project perf` reports
+`detect`/`identify` time, CPU, GPU and VRAM; `project golden` reports TP/FP/FN. `perf_runs.jsonl` records `NEME_*`
+environment settings; keep a copy of the project's threshold overrides with the results for reproducibility.
 
 ## Memory safety (Phase 1.1)
 | Env | Default | Effect |
@@ -72,14 +75,13 @@ CPU cores used by this process, GPU busy %, share of samples with GPU < 10 % (`g
 VRAM peak, RSS peak; `release_models`, worker counts, `NEME_*` env, GPU name/driver, video / scene /
 tracklet / kept counts, `info.gpu_degraded` (non-empty = a model fell back to CPU, discard that baseline).
 
-Read it: `uv run neme-anima project perf <project> [--last N]` (latest session = one process; the CLI
+Read it: `uv run --no-sync neme-anima project perf <project> [--last N]` (latest session = one process; the CLI
 loop over 12 videos is one session).
 
-Baseline procedure (v4 behaviour, same settings for every run, run each case twice and keep the second
-to exclude cold disk cache):
+Historical v4 baseline (run on the v4 checkout, same settings for every run; the second run excludes cold disk cache):
 1. One episode: `project extract <project> --video <stem>`.
 2. Twelve episodes: `project extract <project>` (the CLI reloads models per episode, as in v4).
-3. Save the two `project perf` tables in CHANGELOG.md.
+3. The original tables are in [CHANGELOG.md](../CHANGELOG.md).
 
 Limits of the numbers:
 - VRAM comes from `nvidia-smi memory.used` (whole device, other apps included); compare against `vram_start_mb`.
@@ -90,7 +92,7 @@ Limits of the numbers:
   `uv run python -c "from neme_anima import perf; print(perf._rss_mb(), perf._system_cpu_times(), perf._gpu_sample())"`.
 
 ## Golden dataset (accuracy baseline)
-1. Pick one episode with its references and run v4 extraction.
+1. Pick one episode with its references and run extraction on the version being measured.
 2. `project golden <project> --video <stem> --export golden_<stem>.json` writes a label template pre-filled
    with the current result (kept -> its character slug, rejected -> `null`).
 3. Correct `character` (true slug, or `null` for non-reference people and false detections). Add entries
@@ -110,9 +112,9 @@ confusion pairs, `negatives_clean`, `unlabeled_kept`. Keep the labels file outsi
 
 Tracking uses `ByteTrackCore` (`bytetrack.py`, NumPy + SciPy, no `supervision`). It matches `supervision.ByteTrack` 0.27 on a differential test
 (24,066 emitted detections, 100 % same identity partition) and is ~2.7x faster; the `track` stage is only ~2 s per episode anyway.
-`track_fps` and `track_max_lost_steps` are written to the run info in `perf_runs.jsonl`. The cache metadata version is 2, so tracklets cached by v4 read as stale.
+`track_fps` and `track_max_lost_steps` are written to the run info in `perf_runs.jsonl`. The current extraction metadata schema is version 3; older stamps may be marked stale.
 
-WD14 batches that fail with an ONNX arena out-of-memory error are halved (16 -> 8 -> 4) and the working size is remembered until the models are released.
+WD14 batches that fail with an ONNX arena out-of-memory error are halved (e.g. 8 → 4); the working size is remembered until the models are released.
 
 ### Measured on the target PC (RTX 5090, 3 episodes, run 2, Fase 1 + 1.2)
 Wall 914.5 s vs 1097 s for v4 (-16.6 %); detect 417 s vs 526 s (63.6 vs 50.5 frames/s); identify 325 s vs 382 s; detect RSS peak 11.3 GB vs 76 GB.
@@ -123,7 +125,7 @@ Open issue (Insiden 1.3): process commit grows ~8 GB per episode while models st
 - RSS at identify is 18-20 GB with 6 workers (about 3 GB per worker), not the ~1 GB per worker estimated earlier.
 - `commit_mb - rss_mb - vram_mb` stayed between -0.9 and -0.2 GB in every sample of a 3-episode trace: process commit follows VRAM in use. The check still owed is >= 5 episodes: commit at the start of ep04-ep06 should stay ~16-17 GB.
 
-| Setting (thresholds.json) | Default | Effect (Phase 3) |
+| Key in `project.json` under `thresholds_overrides` | Default | Effect |
 |---|---|---|
 | `output.full_frames` | `selected` | `off` / `kept` / `selected`. One PNG per source frame that produced a saved crop. Costs disk and identify-stage CPU (not yet measured). |
 | `quality.enabled` | true | `false` = Phase 2 behaviour (every unmatched crop goes to `rejected/`). |

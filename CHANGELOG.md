@@ -1,7 +1,13 @@
 # Changelog
 
-Format: per versi/fase, dipisah menjadi Ditambahkan, Diubah, Tidak diubah, Verifikasi, Temuan, TODO.
-Catatan alasan desain ditulis di sini, bukan sebagai komentar di dalam kode.
+Panduan untuk checkout saat ini ada di [README](README.md). Entri fase di bawah mencatat perilaku dan hasil pengujian pada saat masing-masing perubahan dibuat.
+
+## [Belum dirilis] Crop manual, pengaturan, dan panduan pengguna
+
+- **Crop manual** dapat diaktifkan per proyek di **Settings → Workflow**. Default OFF, termasuk untuk proyek lama tanpa nilai tersimpan. Saat OFF, editor dan penyimpanan crop manual dinonaktifkan; crop yang sudah tersimpan tetap dipakai di grid dan ekspor.
+- **Use saved thresholds as defaults** menyalin override ambang dan blacklist dari proyek saat ini ke proyek baru yang dibuat melalui UI atau CLI. **Clear custom defaults** mengembalikan default aplikasi untuk proyek berikutnya. Settings menandai perubahan yang belum disimpan dan memperingatkan saat pengguna berpindah konteks. Opsi LLM **Disable model thinking** sekarang ikut dimuat kembali.
+- README dan catatan terkait mengikuti alur Sources → Frames → Export, shortcut aktual, dan repo `hanazawa-kun/neme-anima`. Pada checkout ini, modul Training lama belum terhubung ke UI maupun API.
+- `uv.lock` dan metadata `package-lock.json` disinkronkan dengan manifest; versi paket tetap mengikuti `pyproject.toml`.
 
 ## [Belum dirilis] Fase 6.3: installer Windows berhenti di langkah 5/7
 
@@ -28,7 +34,7 @@ Sumber: keluaran `install_and_run.bat` (Windows build 26100, uv 0.13.5).
 ### Belum teruji
 - Windows PowerShell 5.1 (tidak tersedia di sandbox).
 
-: ekstraksi berhenti di akhir episode (`failed on both decoders`)
+## [Belum dirilis] Fase 6.2: ekstraksi berhenti di akhir episode (`failed on both decoders`)
 
 Sumber: `logs-neme-anima-v6_1.txt`, `neme-anima.log`, `memory_trace_0ac8b394.log`, `faulthandler.log` (10 Desember 2026), `project extract` 9 episode.
 
