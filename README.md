@@ -35,7 +35,7 @@ The installer sets up everything else with `winget`: Visual C++ runtime, `uv`, N
 ## One-click install and run
 
 ```bat
-git clone https://github.com/negaga53/neme-anima.git
+git clone https://github.com/hanazawa-kun/neme-anima.git
 cd neme-anima
 install_and_run.bat
 ```

@@ -29,6 +29,10 @@ dependencies = [
     "python-multipart>=0.0.9",
 ]
 
+[project.urls]
+Repository = "https://github.com/hanazawa-kun/neme-anima"
+Issues = "https://github.com/hanazawa-kun/neme-anima/issues"
+
 [project.scripts]
 neme-anima = "neme_anima.cli:app"
 
