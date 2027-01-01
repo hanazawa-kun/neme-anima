@@ -93,6 +93,7 @@ export interface ProjectView {
   pause_before_tag: boolean;
   auto_delete_rejected: boolean;
   tag_autocomplete: boolean;
+  manual_crop_enabled: boolean;
   rejected_count: number;
   /** The project folder lies inside the program's own folder: replacing the program can
    *  destroy it. The UI shows a warning with the `project move` command. */

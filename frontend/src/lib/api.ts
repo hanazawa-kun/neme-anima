@@ -59,6 +59,7 @@ export const patchProject = (
     pause_before_tag?: boolean;
     auto_delete_rejected?: boolean;
     tag_autocomplete?: boolean;
+    manual_crop_enabled?: boolean;
     llm?: Partial<LLMConfig>;
   },
 ) => request<ProjectView>(`/api/projects/${encodeURIComponent(slug)}`, {

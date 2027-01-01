@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +49,12 @@ async def client(app):
         yield c
 
 
+@pytest.fixture
+def manual_crop_enabled(project_with_frames: Project) -> None:
+    project_with_frames.manual_crop_enabled = True
+    project_with_frames.save()
+
+
 async def test_list_all_frames(client, project_with_frames: Project):
     resp = await client.get(f"/api/projects/{project_with_frames.slug}/frames")
     assert resp.status_code == 200
@@ -58,6 +65,7 @@ async def test_list_all_frames(client, project_with_frames: Project):
     assert filenames[1].startswith("ep02__")
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_list_hides_crop_derivatives(
     client, project_with_frames: Project,
 ) -> None:
@@ -123,6 +131,7 @@ async def test_list_frames_unsorted_total_counts_orphans(
     assert resp.json()["unsorted_total"] == 1
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_list_frames_has_crop_flag(
     client, project_with_frames: Project,
 ):
@@ -1029,6 +1038,39 @@ async def test_get_frame_image(client, project_with_frames: Project):
     assert len(resp.content) > 0
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_manual_crop_switch(client, project_with_frames: Project, legacy):
+    project = project_with_frames
+    if legacy:
+        config = project.root / "project.json"
+        data = json.loads(config.read_text(encoding="utf-8"))
+        del data["manual_crop_enabled"]
+        config.write_text(json.dumps(data), encoding="utf-8")
+
+    name = "ep01__s000_t001_f000010"
+    project_url = f"/api/projects/{project.slug}"
+    crop_url = f"{project_url}/frames/{name}/crop"
+    rect = {"x": 0, "y": 0, "width": 10, "height": 10}
+    derivative = project.kept_dir / f"{name}_crop.png"
+    spec = project.kept_dir / f"{name}.crop.json"
+    assert (await client.get(project_url)).json()["manual_crop_enabled"] is False
+    assert (await client.post(crop_url, json=rect)).status_code == 409
+    assert (await client.patch(project_url, json={"manual_crop_enabled": "false"})).status_code == 422
+    assert not derivative.exists()
+    assert not spec.exists()
+
+    assert (await client.patch(project_url, json={"manual_crop_enabled": True})).status_code == 200
+    assert (await client.get(project_url)).json()["manual_crop_enabled"] is True
+    assert (await client.post(crop_url, json=rect)).status_code == 200
+    saved = derivative.read_bytes()
+
+    assert (await client.patch(project_url, json={"manual_crop_enabled": False})).status_code == 200
+    assert (await client.post(crop_url, json={**rect, "width": 5})).status_code == 409
+    assert derivative.read_bytes() == saved
+    assert (await client.get(crop_url)).json() == rect
+
+
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_crop_creates_image_only_derivative(
     client, project_with_frames: Project, tmp_path: Path,
 ) -> None:
@@ -1066,6 +1108,7 @@ async def test_crop_creates_image_only_derivative(
     assert orig_txt.read_text(encoding="utf-8") == orig_text_before
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_crop_removes_legacy_crop_txt(
     client, project_with_frames: Project,
 ) -> None:
@@ -1086,6 +1129,7 @@ async def test_crop_removes_legacy_crop_txt(
     assert not legacy.exists()
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_crop_clamps_oob_rectangle(
     client, project_with_frames: Project,
 ) -> None:
@@ -1103,6 +1147,7 @@ async def test_crop_clamps_oob_rectangle(
         assert im.size == (10, 10)
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_crop_404_for_unknown_frame(
     client, project_with_frames: Project,
 ) -> None:
@@ -1113,6 +1158,7 @@ async def test_crop_404_for_unknown_frame(
     assert resp.status_code == 404
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_crop_overwrites_previous_derivative(
     client, project_with_frames: Project,
 ) -> None:
@@ -1143,6 +1189,7 @@ async def test_crop_overwrites_previous_derivative(
     }
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_get_crop_rect_returns_saved_rectangle(
     client, project_with_frames: Project,
 ) -> None:
@@ -1171,6 +1218,7 @@ async def test_get_crop_rect_404_when_no_crop(
     assert resp.status_code == 404
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_deleting_original_also_clears_crop_artifacts(
     client, project_with_frames: Project,
 ) -> None:
@@ -1195,6 +1243,7 @@ async def test_deleting_original_also_clears_crop_artifacts(
     assert not spec.exists()
 
 
+@pytest.mark.usefixtures("manual_crop_enabled")
 async def test_deleting_derivative_clears_only_sidecar(
     client, project_with_frames: Project,
 ) -> None:

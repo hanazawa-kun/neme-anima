@@ -148,6 +148,11 @@
     tagAutocomplete = projectsStore.active?.tag_autocomplete ?? true;
   });
 
+  let manualCropEnabled = $state(projectsStore.active?.manual_crop_enabled ?? false);
+  $effect(() => {
+    manualCropEnabled = projectsStore.active?.manual_crop_enabled ?? false;
+  });
+
   // Probe whether the tag list has been downloaded so we can nudge the user to
   // run `neme-anima tags fetch` if it's missing.
   let tagListPresent = $state<boolean>(true);
@@ -290,6 +295,7 @@
         pause_before_tag: pauseBeforeTag,
         auto_delete_rejected: autoDeleteRejected,
         tag_autocomplete: tagAutocomplete,
+        manual_crop_enabled: manualCropEnabled,
         llm: {
           // Force disabled if no model selected — server-side has the same
           // guard but enforcing it here keeps the saved state self-consistent.
@@ -370,6 +376,22 @@
 
   <div class="bg-ink-900 border border-ink-700 rounded-xl p-4 mb-3">
     <h3 class="text-sm font-medium text-slate-200 mb-3">Workflow</h3>
+    <label class="flex items-start gap-3 cursor-pointer mb-3">
+      <input
+        type="checkbox"
+        role="switch"
+        aria-describedby="manual-crop-help"
+        bind:checked={manualCropEnabled}
+        class="mt-0.5 w-4 h-4 rounded bg-ink-950 border-ink-700 accent-accent-500"
+      />
+      <span class="flex-1">
+        <span class="block text-sm text-slate-200">Manual crop <span aria-hidden="true">· {manualCropEnabled ? "ON" : "OFF"}</span></span>
+        <span id="manual-crop-help" class="block text-xs text-slate-500 mt-0.5">
+          Enable editing and saving crops in the Frames viewer. Off by default;
+          saved crops are kept. This does not change automatic extraction.
+        </span>
+      </span>
+    </label>
     <label class="flex items-start gap-3 cursor-pointer">
       <input
         type="checkbox"

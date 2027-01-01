@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import * as api from "$lib/api";
   import { focusTrap } from "$lib/actions/focusTrap";
   import { createFlash } from "$lib/composables/flash.svelte";
@@ -39,6 +39,7 @@
   const MIN_SHORT_SIDE_PX = 512;
 
   let filename = $derived(filenames[index] ?? "");
+  let manualCropEnabled = $derived(projectsStore.active?.manual_crop_enabled === true);
   let imageUrl = $derived(
     projectsStore.active && filename
       ? api.frameImageUrl(projectsStore.active.slug, filename)
@@ -167,7 +168,7 @@
     savedRectFor = "";
     imageLoadedFor = "";
     modified = false;
-    void loadSavedRect(fn);
+    if (manualCropEnabled) untrack(() => void loadSavedRect(fn));
   });
 
   function measureViewport() {
@@ -189,7 +190,7 @@
   let cropShortSide = $derived(Math.min(cropW, cropH));
   let arInRange = $derived(cropAR >= AR_MIN && cropAR <= AR_MAX);
   let sizeOk = $derived(cropShortSide >= MIN_SHORT_SIDE_PX);
-  let canConfirm = $derived(modified && arInRange && sizeOk && !saving);
+  let canConfirm = $derived(manualCropEnabled && modified && arInRange && sizeOk && !saving);
 
   let invalidReason = $derived.by(() => {
     if (!arInRange) {
@@ -216,7 +217,7 @@
   } | null>(null);
 
   function startDrag(mode: DragMode, ev: PointerEvent) {
-    if (!mode) return;
+    if (!manualCropEnabled || saving || !mode) return;
     ev.preventDefault();
     ev.stopPropagation();
     (ev.currentTarget as Element).setPointerCapture(ev.pointerId);
@@ -228,7 +229,7 @@
   }
 
   function onPointerMove(ev: PointerEvent) {
-    if (!dragMode || !dragStart) return;
+    if (!manualCropEnabled || saving || !dragMode || !dragStart) return;
     const dxImg = (ev.clientX - dragStart.px) / scale;
     const dyImg = (ev.clientY - dragStart.py) / scale;
 
@@ -336,22 +337,23 @@
   async function confirmCrop() {
     const slug = projectsStore.active?.slug;
     if (!slug || !canConfirm) return;
+    const target = filename;
+    const rect = { x: cropX, y: cropY, width: cropW, height: cropH };
     saving = true;
     try {
-      await api.cropFrame(slug, filename, {
-        x: cropX, y: cropY, width: cropW, height: cropH,
-      });
+      await api.cropFrame(slug, target, rect);
+      if (projectsStore.active?.slug !== slug) return;
+      oncropped(target);
+      if (filename !== target) return;
       // Keep the modal open: a crop never touches the original image (the
       // derivative is a hidden sibling), so rebase the overlay to the saved
       // rect, clear `modified`, and flash a confirmation instead of closing.
-      savedRect = { x: cropX, y: cropY, width: cropW, height: cropH };
-      initialX = cropX; initialY = cropY; initialW = cropW; initialH = cropH;
+      savedRect = rect;
+      initialX = rect.x; initialY = rect.y; initialW = rect.width; initialH = rect.height;
       modified = false;
       cropSavedFlash.trigger();
-      oncropped(filename);
     } catch (e) {
-      console.error("crop failed", e);
-      toasts.error("Crop failed — see console for details.");
+      toasts.error(api.apiMessage(e));
     } finally {
       saving = false;
     }
@@ -406,7 +408,7 @@
         />
 
         <!-- Dim overlay outside the rect (4 strips). -->
-        {#if cropW > 0 && cropH > 0}
+        {#if manualCropEnabled && cropW > 0 && cropH > 0}
           <div class="absolute inset-x-0 top-0 bg-black/60 pointer-events-none"
                style="height: {rectDispY}px;"></div>
           <div class="absolute inset-x-0 bottom-0 bg-black/60 pointer-events-none"
@@ -455,7 +457,7 @@
         {/if}
 
         <!-- Validate button: only when modified. -->
-        {#if modified}
+        {#if manualCropEnabled && modified}
           <button
             type="button"
             onclick={(e) => { e.stopPropagation(); void confirmCrop(); }}
@@ -463,7 +465,7 @@
             title={canConfirm
               ? "Save crop (Enter)"
               : invalidReason || (saving ? "Saving…" : "")}
-            aria-label="Confirm crop"
+            aria-label="Save crop"
             class="absolute top-2 right-2 w-9 h-9 rounded-full text-base font-bold flex items-center justify-center shadow-lg transition-all
               {canConfirm
                 ? 'bg-emerald-500 hover:bg-emerald-400 text-white'
@@ -474,7 +476,7 @@
         {/if}
 
         <!-- Crop-saved toast: shown briefly after a save; modal stays open. -->
-        {#if cropSavedFlash.active}
+        {#if manualCropEnabled && cropSavedFlash.active}
           <div
             class="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-emerald-500 text-white text-xs font-medium shadow-lg pointer-events-none"
           >Crop saved ✓</div>
@@ -511,6 +513,9 @@
       title="Show the whole source frame this crop was cut from"
       onclick={() => (fullFrameOpen = true)}
     >Full frame</button>
+    {#if !manualCropEnabled}
+      <p class="text-xs text-slate-400">Manual crop is off. Enable it in Settings → Workflow, then click Save.</p>
+    {/if}
     <TagEditorPanel
       {filename}
       ondirty={(d) => (tagsDirty = d)}

@@ -245,6 +245,7 @@ class Project:
     # dropdown. Purely a UI nicety — has no effect on the pipeline.
     tag_autocomplete: bool = True
     llm: LLMConfig = field(default_factory=LLMConfig)
+    manual_crop_enabled: bool = False
 
     # ---------------- factory methods ----------------
 
@@ -292,6 +293,7 @@ class Project:
             pause_before_tag=bool(data.get("pause_before_tag", True)),
             auto_delete_rejected=bool(data.get("auto_delete_rejected", False)),
             tag_autocomplete=bool(data.get("tag_autocomplete", True)),
+            manual_crop_enabled=data.get("manual_crop_enabled") is True,
             llm=LLMConfig(
                 enabled=bool(llm_raw.get("enabled", False)),
                 endpoint=str(llm_raw.get("endpoint") or "http://localhost:1234"),
@@ -397,6 +399,7 @@ class Project:
             "pause_before_tag": self.pause_before_tag,
             "auto_delete_rejected": self.auto_delete_rejected,
             "tag_autocomplete": self.tag_autocomplete,
+            "manual_crop_enabled": self.manual_crop_enabled,
             "llm": asdict(self.llm),
         }
         write_text_atomic(self.root / "project.json", json.dumps(out, indent=2))

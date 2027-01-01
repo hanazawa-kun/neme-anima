@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from neme_anima import fsutil
 from neme_anima.config import Thresholds
@@ -47,6 +47,7 @@ class PatchProjectBody(BaseModel):
     pause_before_tag: bool | None = None
     auto_delete_rejected: bool | None = None
     tag_autocomplete: bool | None = None
+    manual_crop_enabled: StrictBool | None = None
     llm: LLMConfigBody | None = None
 
 
@@ -125,6 +126,7 @@ def _project_view(project: Project) -> dict:
         "pause_before_tag": project.pause_before_tag,
         "auto_delete_rejected": project.auto_delete_rejected,
         "tag_autocomplete": project.tag_autocomplete,
+        "manual_crop_enabled": project.manual_crop_enabled,
         "rejected_count": _count_rejected(project),
         "inside_code_folder": fsutil.inside_code_tree(project.root),
         "llm": asdict(project.llm),
@@ -258,6 +260,8 @@ async def patch_project(
         project.auto_delete_rejected = body.auto_delete_rejected
     if body.tag_autocomplete is not None:
         project.tag_autocomplete = body.tag_autocomplete
+    if body.manual_crop_enabled is not None:
+        project.manual_crop_enabled = body.manual_crop_enabled
     if body.llm is not None:
         if body.llm.enabled is not None:
             project.llm.enabled = body.llm.enabled

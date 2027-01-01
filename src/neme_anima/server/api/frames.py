@@ -953,6 +953,9 @@ async def crop_frame_endpoint(
     ``<filename>.crop.json`` sidecar records the rectangle so the modal can
     repaint the overlay when the original is reopened.
     """
+    if not project.manual_crop_enabled:
+        raise HTTPException(status_code=409, detail="Enable Manual crop in project Settings first.")
+
     from PIL import Image
 
     src_png, _ = _frame_paths(project, filename)
