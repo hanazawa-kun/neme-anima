@@ -471,12 +471,15 @@
       <input
         type="checkbox"
         role="switch"
+        aria-labelledby="manual-crop-label"
         aria-describedby="manual-crop-help"
         bind:checked={manualCropEnabled}
         class="mt-0.5 w-4 h-4 rounded bg-ink-950 border-ink-700 accent-accent-500"
       />
       <span class="flex-1">
-        <span class="block text-sm text-slate-200">Manual crop <span aria-hidden="true">· {manualCropEnabled ? "ON" : "OFF"}</span></span>
+        <span id="manual-crop-label" class="block text-sm text-slate-200">
+          Manual crop <span aria-hidden="true">· {manualCropEnabled ? "ON" : "OFF"}</span>
+        </span>
         <span id="manual-crop-help" class="block text-xs text-slate-500 mt-0.5">
           Enable editing and saving crops in the Frames viewer. Off by default;
           saved crops are kept. This does not change automatic extraction.

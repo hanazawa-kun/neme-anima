@@ -1,13 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render } from "@testing-library/svelte";
+import { fireEvent, render, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
 import * as api from "../src/lib/api";
 import { framesStore } from "../src/lib/stores/frames.svelte";
+import { projectsStore } from "../src/lib/stores/projects.svelte";
 import { viewStore } from "../src/lib/stores/view.svelte";
 import { detectionsStore } from "../src/lib/stores/detections.svelte";
 import CategoryTabs from "../src/lib/components/CategoryTabs.svelte";
 import FullFrameModal from "../src/lib/components/FullFrameModal.svelte";
-import type { DetectionsSummary } from "../src/lib/types";
+import SettingsTab from "../src/lib/components/SettingsTab.svelte";
+import type { DetectionsSummary, ProjectView } from "../src/lib/types";
 
 // Same happy-dom workaround as tagListComponent.test.ts.
 beforeAll(() => {
@@ -77,6 +79,56 @@ describe("api: Fase 6 requests", () => {
     const calls = mockFetch(() => ({ body: { total: 0, items: [] } }));
     await api.listDetections("p", { status: "low_quality", order: "sharpness_asc", limit: 50 });
     expect(calls[0].url).toBe("/api/projects/p/detections?status=low_quality&order=sharpness_asc&limit=50");
+  });
+});
+
+describe("Settings", () => {
+  it("requires Save before using edited thresholds as defaults", async () => {
+    let project: ProjectView = {
+      slug: "p", name: "P", folder: "/p", created_at: "", sources: [], refs: [],
+      characters: [], thresholds_overrides: {}, source_root: null, pause_before_tag: true,
+      auto_delete_rejected: false, tag_autocomplete: true, manual_crop_enabled: false,
+      rejected_count: 0, inside_code_folder: false,
+      llm: { enabled: false, endpoint: "http://localhost:1234", model: "", prompt: "",
+        api_key: "", disable_thinking: false },
+    };
+    projectsStore.active = project;
+    const calls = mockFetch((url, init) => {
+      if (url === "/api/projects/p" && init?.method === "PATCH") {
+        project = { ...project, ...JSON.parse(String(init.body)) };
+        return { body: project };
+      }
+      if (url === "/api/projects/p/defaults/thresholds") return { body: project.thresholds_overrides };
+      if (url === "/api/projects") return { body: [] };
+      return { body: {} };
+    });
+    const view = render(SettingsTab);
+    try {
+      const crop = view.getByRole<HTMLInputElement>("switch", { name: "Manual crop" });
+      const defaults = view.getByRole<HTMLButtonElement>("button", { name: "Use saved thresholds as defaults" });
+      expect(crop.checked).toBe(false);
+
+      await fireEvent.input(view.getByRole("textbox", { name: "frame_stride" }), { target: { value: "8" } });
+      await fireEvent.change(crop, { target: { checked: true } });
+      expect(view.getByText("Unsaved changes")).toBeTruthy();
+      expect(viewStore.settingsDirty).toBe(true);
+      expect(defaults.disabled).toBe(true);
+      expect(projectsStore.active?.thresholds_overrides).toEqual({});
+
+      await fireEvent.click(view.getByRole("button", { name: "Save", exact: true }));
+      await waitFor(() => expect(view.getByText("All changes saved")).toBeTruthy());
+      expect(viewStore.settingsDirty).toBe(false);
+      expect(project.manual_crop_enabled).toBe(true);
+      expect(project.thresholds_overrides).toEqual({ detect: { frame_stride: 8 } });
+      expect(defaults.disabled).toBe(false);
+      await fireEvent.click(defaults);
+      await waitFor(() => expect(view.getByText(/Custom defaults are saved/)).toBeTruthy());
+      expect(calls.find((call) => call.url.endsWith("/p/defaults/thresholds"))?.init?.method).toBe("PUT");
+    } finally {
+      view.unmount();
+      projectsStore.active = null;
+      vi.unstubAllGlobals();
+    }
   });
 });
 
