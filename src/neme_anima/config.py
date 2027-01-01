@@ -36,7 +36,8 @@ class DetectConfig:
 class TrackConfig:
     track_thresh: float = 0.25
     match_thresh: float = 0.8
-    frame_rate: int = 30
+    # Tracker step rate (video fps / frame_stride); the pipeline overrides it per video.
+    frame_rate: float = 30.0
     track_buffer: int = 30
     min_tracklet_len: int = 3  # frames
 
@@ -112,6 +113,62 @@ class DedupConfig:
 
 
 @dataclass
+class QualityConfig:
+    """Universal quality gate for crops that matched no reference (Fase 3).
+
+    Only the objective checks (size, aspect) reject by default. The edge-masked
+    sharpness is always *measured and stored*, but ``min_edge_sharpness`` = 0
+    keeps it measure-only: no threshold ships without calibration on real
+    crops (``neme-anima project quality-report`` prints the distribution).
+    A crop that fails is moved to ``output/review/low_quality/``, never deleted.
+    """
+    enabled: bool = True
+    min_width: int = 96               # px, in the ORIGINAL frame (bbox), not the upscaled crop
+    min_height: int = 96
+    min_aspect: float = 0.2           # width / height
+    max_aspect: float = 4.0
+    canonical_side: int = 256         # longest side the sharpness is measured at
+    min_edge_sharpness: float = 0.0   # 0 = measure only
+    min_edge_pixels: int = 0          # 0 = measure only (flat/empty crop detector)
+
+
+@dataclass
+class OutputConfig:
+    """Full-frame (pre-crop) export.
+
+    ``selected`` = one PNG per source frame that produced at least one
+    saved crop (kept, unmatched or low_quality), written once per frame.
+    ``kept`` = only frames behind a matched/kept crop. ``off`` = none.
+    ``all detected frames`` is NOT implemented (needs the detect stage; Fase 5).
+    """
+    full_frames: str = "selected"     # off | kept | selected
+
+
+@dataclass
+class ClusterConfig:
+    """Pengaturan clustering ulang-identifikasi (Fase 4); alasan dan makna ada di CHANGELOG."""
+    link_distance: float = 0.0
+    linkage: str = "average"
+    metric_block: int = 96
+    reps_per_cluster: int = 3
+
+
+@dataclass
+class PerfConfig:
+    """Parallelism knobs. 0 = auto-size from the CPU core count.
+
+    These only change *speed*, never results, so they are deliberately not part
+    of the extraction-cache freshness stamp.
+    """
+    scene_workers: int = 0      # processes scanning chunks of the video for cuts
+    detect_workers: int = 0     # threads: decode + person detection
+    identify_workers: int = 0   # threads: CCIP scoring, frame pick, crop, PNG write
+    tag_workers: int = 0        # threads: WD14 tagging / LLM captions
+    detect_chunk_frames: int = 24  # sampled frames per detection task
+    overlap_episodes: int = 0   # active episodes overlapped (0 = auto = 2; 1 = off; max 2)
+
+
+@dataclass
 class Thresholds:
     scene: SceneConfig = field(default_factory=SceneConfig)
     detect: DetectConfig = field(default_factory=DetectConfig)
@@ -121,13 +178,17 @@ class Thresholds:
     crop: CropConfig = field(default_factory=CropConfig)
     tag: TagConfig = field(default_factory=TagConfig)
     dedup: DedupConfig = field(default_factory=DedupConfig)
+    quality: QualityConfig = field(default_factory=QualityConfig)
+    output: OutputConfig = field(default_factory=OutputConfig)
+    cluster: ClusterConfig = field(default_factory=ClusterConfig)
+    perf: PerfConfig = field(default_factory=PerfConfig)
 
     def to_json(self, path: Path) -> None:
-        path.write_text(json.dumps(asdict(self), indent=2))
+        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8", newline="\n")
 
     @classmethod
     def from_json(cls, path: Path) -> "Thresholds":
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         tag_raw = data.get("tag", {})
         return cls(
             scene=SceneConfig(**_filter_known(SceneConfig, data.get("scene", {}))),
@@ -143,4 +204,8 @@ class Thresholds:
                 "exclude_tags": tuple(tag_raw.get("exclude_tags", ())),
             }),
             dedup=DedupConfig(**_filter_known(DedupConfig, data.get("dedup", {}))),
+            quality=QualityConfig(**_filter_known(QualityConfig, data.get("quality", {}))),
+            output=OutputConfig(**_filter_known(OutputConfig, data.get("output", {}))),
+            cluster=ClusterConfig(**_filter_known(ClusterConfig, data.get("cluster", {}))),
+            perf=PerfConfig(**_filter_known(PerfConfig, data.get("perf", {}))),
         )

@@ -45,5 +45,5 @@ def update_sidecar(
         tags if tags is not None else current_tags,
         description if description is not None else current_description,
     )
-    txt_path.write_text(final, encoding="utf-8")
+    txt_path.write_text(final, encoding="utf-8", newline="\n")
     return final

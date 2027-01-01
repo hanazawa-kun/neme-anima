@@ -1,4 +1,6 @@
-export type Tab = "sources" | "frames" | "training" | "settings";
+import type { FramesCategory } from "$lib/types";
+
+export type Tab = "sources" | "frames" | "settings";
 
 /** Sentinel values the UI uses for the character filter chip row.
  *  - "all": no character filter — the grid shows every kept frame and each
@@ -11,6 +13,8 @@ export type CharacterFilter = "all" | "unsorted" | string;
 
 class ViewStore {
   tab = $state<Tab>("frames");
+  /** Frames tab: matched characters, discovered clusters, or the low-quality review pile. */
+  framesCategory = $state<FramesCategory>("matched");
   density = $state<number>(7); // columns in the frame grid (3-12)
   // Grid thumbnail scaling. false = fill the 3:4 tile (object-cover, crops);
   // true = fit the whole image inside the tile (object-contain, black bars,

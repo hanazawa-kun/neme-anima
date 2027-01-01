@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any
 
-from neme_anima.pipeline_progress import PipelineProgress
+from neme_anima.pipeline_progress import PipelineCancelled, PipelineProgress
 from neme_anima.server.events import Broadcaster, Event
 
 
@@ -61,9 +61,21 @@ class BroadcasterProgress(PipelineProgress):
         # Pause/resume — used by the pipeline to wait for a user action (e.g.
         # reviewing kept frames before tagging). Set from the asyncio side
         # via ``resume()``.
+        self._cancel_event = threading.Event()
         self._pause_event = threading.Event()
         self._paused: bool = False
         self._pause_message: str = ""
+
+    # ----------- cancellation ------------------------------------------------
+
+    def cancel(self) -> None:
+        """Thread-safe; also releases a paused wait so the job can unwind."""
+        self._cancel_event.set()
+        self._pause_event.set()
+
+    def raise_if_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise PipelineCancelled("job cancelled by user")
 
     # ----------- PipelineProgress callbacks (called from worker thread) -----
 
@@ -177,6 +189,7 @@ class BroadcasterProgress(PipelineProgress):
             self._paused = False
             self._pause_message = ""
         self._publish(force=True)
+        self.raise_if_cancelled()  # cancel() also wakes the pause wait
 
     def resume(self) -> None:
         """Called from the asyncio side (API handler) to release a paused job."""

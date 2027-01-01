@@ -69,16 +69,15 @@ def test_run_rerun_uses_cache(synth_video: Path, ref_image: Path, tmp_path: Path
 
 
 @pytest.mark.gpu
-def test_run_extract_respects_excluded_refs(
+def test_excluded_refs_leave_no_effective_reference_and_no_longer_block_the_run(
     synth_video: Path, ref_image: Path, tmp_path: Path
 ):
-    """If all refs are excluded for a source, the extraction must fail clearly."""
+    from neme_anima import pipeline
+
     project = Project.create(tmp_path / "proj", name="proj")
-    # ``add_ref`` copies the image into ``project.root/refs/`` and returns the
-    # ``RefImage`` whose ``.path`` is the canonical identifier — that's what
-    # ``excluded_refs`` is matched against, NOT the user's input path.
     ref = project.add_ref(ref_image)
     project.add_source(synth_video)
     project.set_excluded_refs(0, [ref.path])
-    with pytest.raises(ValueError, match="effective references"):
-        run_extract(project=project, source_idx=0)
+    assert not any(pipeline._refs_by_character(project, 0).values())
+    assert "no character has effective references" not in Path(pipeline.__file__).read_text(
+        encoding="utf-8")

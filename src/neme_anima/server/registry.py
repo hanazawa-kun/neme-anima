@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +20,23 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 CREATE INDEX IF NOT EXISTS projects_last_opened ON projects(last_opened_at DESC);
 """
+
+
+def default_state_dir() -> Path:
+    """Where the registry (and logs, tag vocabulary) live: ``$NEME_STATE_DIR`` if
+    set, else ``~/.neme-anima``. The UI server and the CLI must agree on this,
+    otherwise a project made by one is invisible to the other."""
+    override = os.environ.get("NEME_STATE_DIR")
+    return Path(override) if override else Path.home() / ".neme-anima"
+
+
+def default_registry() -> ProjectRegistry:
+    """The registry the UI server reads (``<state dir>/db.sqlite``)."""
+    return ProjectRegistry(default_state_dir() / "db.sqlite")
+
+
+def _same_folder(a: str | Path, b: str | Path) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 @dataclass(frozen=True)
@@ -64,6 +82,21 @@ class ProjectRegistry:
         got = self.get(project.slug)
         assert got is not None
         return got
+
+    def conflicting_entry(self, slug: str, folder: str | Path) -> RegistryEntry | None:
+        """An entry that already owns ``slug`` from a DIFFERENT folder that still
+        holds a project. ``register`` upserts by slug, so registering over such an
+        entry would silently repoint the UI's project to the new folder.
+
+        The slug is the folder's name, so two projects both called ``megumin`` in
+        different parents collide. An entry whose folder is gone is not a
+        conflict (it may be re-registered at its new location)."""
+        entry = self.get(slug)
+        if entry is None or _same_folder(entry.folder, folder):
+            return None
+        if not (Path(entry.folder) / "project.json").exists():
+            return None
+        return entry
 
     def unregister(self, slug: str) -> None:
         with self._connect() as conn:

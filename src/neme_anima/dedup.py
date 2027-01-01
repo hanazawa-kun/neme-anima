@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 
 from neme_anima.config import DedupConfig
+from neme_anima.fsutil import atomic_replace, safe_unlink
 from neme_anima.pipeline_progress import NULL_PROGRESS, PipelineProgress
 from neme_anima.storage.metadata import FrameRecord, MetadataLog
 from neme_anima.storage.project import Project
@@ -113,16 +114,26 @@ def find_duplicate_groups(
         if ra != rb:
             parent[ra] = rb
 
-    # Upper triangle only — distance matrix is symmetric.
-    iu, ju = np.triu_indices(n, k=1)
-    edges = pairwise_distances[iu, ju] < threshold
+    # Upper triangle only — distance matrix is symmetric. Only the pairs that
+    # actually qualify are materialised: the old code turned the whole N*N/2
+    # triangle into Python lists (~50 million ints, several GB, minutes of
+    # pure-Python looping for 10 000 crops) just to union a handful of pairs.
+    below = np.triu(pairwise_distances < threshold, k=1)
     if lookback_frames > 0:
         fi = np.asarray(frame_indices)
-        within_window = np.abs(fi[iu] - fi[ju]) <= lookback_frames
-        edges = edges & within_window
-    for i, j, e in zip(iu.tolist(), ju.tolist(), edges.tolist(), strict=True):
-        if e:
-            union(i, j)
+        # Rows are processed in blocks so the |fi_i - fi_j| window mask never
+        # needs a full N*N temporary.
+        block = 2048
+        for r0 in range(0, n, block):
+            r1 = min(n, r0 + block)
+            sub = below[r0:r1]
+            if not sub.any():
+                continue
+            near = np.abs(fi[r0:r1, None] - fi[None, :]) <= lookback_frames
+            below[r0:r1] = sub & near
+    iu, ju = np.nonzero(below)
+    for i, j in zip(iu.tolist(), ju.tolist(), strict=True):
+        union(i, j)
 
     by_root: dict[int, list[int]] = {}
     for idx in range(n):
@@ -186,19 +197,19 @@ def _move_or_delete(
     if move_to_rejected:
         rej = project.rejected_dir
         rej.mkdir(parents=True, exist_ok=True)
-        png.replace(rej / png.name)
+        atomic_replace(png, rej / png.name)
         if txt.exists():
-            txt.replace(rej / txt.name)
+            atomic_replace(txt, rej / txt.name)
         # Crop derivatives are pure outputs of the kept frame and have no
         # value once the parent is rejected — drop them rather than ferrying
         # them across, since the rejected/ folder is for review, not training.
         for p in (crop_png, crop_json):
             if p.exists():
-                p.unlink()
+                safe_unlink(p)
     else:
         for p in (png, txt, crop_png, crop_json):
             if p.exists():
-                p.unlink()
+                safe_unlink(p)
 
 
 def dedup_kept_for_video(
@@ -249,12 +260,25 @@ def dedup_kept_for_video(
     # gigabytes of preprocessed image data to VRAM in a single ONNX call.
     chunk_size = cfg.embed_batch_size
     feature_chunks: list[np.ndarray] = []
-    for chunk_start in range(0, len(pngs), chunk_size):
-        chunk_imgs = [
-            Image.open(p).convert("RGB")
-            for p in pngs[chunk_start:chunk_start + chunk_size]
-        ]
-        feature_chunks.append(ccip_batch_extract_features(chunk_imgs))
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _load(p: Path):
+        with Image.open(p) as im:
+            return im.convert("RGB")
+
+    # PNG decode (1024 px) is CPU-bound; decode the next chunk on worker
+    # threads while the GPU embeds the current one.
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="dedup-io") as io_pool:
+        starts = list(range(0, len(pngs), chunk_size))
+        nxt = list(io_pool.map(_load, pngs[starts[0]:starts[0] + chunk_size])) if starts else []
+        for i, chunk_start in enumerate(starts):
+            chunk_imgs = nxt
+            if i + 1 < len(starts):
+                ns = starts[i + 1]
+                pending_imgs = io_pool.map(_load, pngs[ns:ns + chunk_size])
+            feature_chunks.append(ccip_batch_extract_features(chunk_imgs))
+            if i + 1 < len(starts):
+                nxt = list(pending_imgs)
     features = np.concatenate(feature_chunks, axis=0)  # (N, D) on CPU
     progress.stage_advance("dedup", n=len(pngs))
     progress.stage_message("dedup", "computing pairwise distances")

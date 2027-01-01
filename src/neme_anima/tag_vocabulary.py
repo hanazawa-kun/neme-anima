@@ -19,6 +19,8 @@ from pathlib import Path
 
 import httpx
 
+from neme_anima.fsutil import atomic_replace, safe_unlink
+
 # danbooru's numeric category column -> human label. Matches the contract in
 # the module docstring and the frontend's tagSearch.ts.
 TAG_CATEGORY = {0: "general", 1: "artist", 3: "copyright", 4: "character", 5: "meta"}
@@ -89,9 +91,9 @@ def fetch_tag_vocabulary(
                 for chunk in resp.iter_bytes():
                     f.write(chunk)
     if not _looks_like_tag_csv(tmp):
-        tmp.unlink(missing_ok=True)
+        safe_unlink(tmp)
         raise ValueError(f"downloaded file from {url} does not look like a danbooru tag CSV")
-    tmp.replace(dest)
+    atomic_replace(tmp, dest)
     return dest
 
 

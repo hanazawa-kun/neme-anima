@@ -1217,3 +1217,158 @@ async def test_deleting_derivative_clears_only_sidecar(
     assert not spec.exists()
     # Original untouched.
     assert (project_with_frames.kept_dir / f"{name}.png").exists()
+
+
+async def test_frame_filename_with_backslash_traversal_is_rejected(
+    client, project_with_frames: Project,
+):
+    """On Windows ``\\`` is a path separator, so a crafted name must not be
+    able to walk out of ``kept/``. The check is OS-independent."""
+    for bad in ("..%5C..%5Cproject.json", "a%5Cb", "%5C..%5Cx"):
+        resp = await client.delete(
+            f"/api/projects/{project_with_frames.slug}/frames/{bad}",
+        )
+        assert resp.status_code == 400, bad
+        assert (project_with_frames.root / "project.json").exists()
+
+
+# ------------------------------------------------- thumbnails + fast export
+
+
+async def test_frame_thumb_returns_small_cached_jpeg(client, project_with_frames: Project):
+    name = "ep01__s000_t001_f000010"
+    big = np.random.randint(0, 255, (1024, 768, 3), dtype=np.uint8)
+    Image.fromarray(big).save(project_with_frames.kept_dir / f"{name}.png")
+    url = f"/api/projects/{project_with_frames.slug}/frames/{name}/thumb?size=256"
+    resp = await client.get(url)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    import io
+
+    with Image.open(io.BytesIO(resp.content)) as im:
+        assert max(im.size) == 256
+    assert len(resp.content) < (project_with_frames.kept_dir / f"{name}.png").stat().st_size / 5
+    # Second hit is served from the on-disk cache (same bytes).
+    assert (await client.get(url)).content == resp.content
+
+
+async def test_frame_thumb_refreshes_after_recrop(client, project_with_frames: Project):
+    name = "ep01__s000_t001_f000010"
+    url = f"/api/projects/{project_with_frames.slug}/frames/{name}/thumb?size=64"
+    first = (await client.get(url)).content
+    Image.fromarray(np.full((16, 16, 3), 255, dtype=np.uint8)).save(
+        project_with_frames.kept_dir / f"{name}.png")
+    assert (await client.get(url)).content != first
+
+
+async def test_frame_thumb_unreadable_png_is_a_clear_422(client, project_with_frames: Project):
+    name = "ep01__s000_t001_f000010"
+    (project_with_frames.kept_dir / f"{name}.png").write_bytes(b"truncated")
+    resp = await client.get(
+        f"/api/projects/{project_with_frames.slug}/frames/{name}/thumb")
+    assert resp.status_code == 422
+    assert "thumbnail failed" in resp.json()["detail"]
+
+
+async def test_frame_thumb_404_and_traversal(client, project_with_frames: Project):
+    base = f"/api/projects/{project_with_frames.slug}/frames"
+    assert (await client.get(f"{base}/nope/thumb")).status_code == 404
+    assert (await client.get(f"{base}/..%5Cproject/thumb")).status_code in (400, 404)
+
+
+async def test_export_prepare_then_download(client, project_with_frames: Project, tmp_path: Path):
+    base = f"/api/projects/{project_with_frames.slug}"
+    resp = await client.post(f"{base}/frames/export-prepare", json={"filenames": [
+        "ep01__s000_t001_f000010", "ep02__s000_t001_f000020", "ghost",
+    ]})
+    assert resp.status_code == 200, resp.text
+    info = resp.json()
+    assert info["count"] == 2 and info["missing"] == ["ghost"] and info["size"] > 0
+
+    dl = await client.get(f"{base}/exports/{info['token']}")
+    assert dl.status_code == 200
+    assert "attachment" in dl.headers["content-disposition"]
+    import io
+    import zipfile
+
+    zf = zipfile.ZipFile(io.BytesIO(dl.content))
+    assert len(zf.namelist()) == 4
+    # PNG is already compressed: storing must not re-deflate it.
+    assert all(i.compress_type == zipfile.ZIP_STORED for i in zf.infolist())
+
+
+async def test_export_prepare_with_nothing_on_disk_is_404(client, project_with_frames: Project):
+    resp = await client.post(
+        f"/api/projects/{project_with_frames.slug}/frames/export-prepare",
+        json={"filenames": ["ghost"]})
+    assert resp.status_code == 404
+    assert "none of the 1" in resp.json()["detail"]
+
+
+async def test_export_download_rejects_bad_or_expired_token(client, project_with_frames: Project):
+    base = f"/api/projects/{project_with_frames.slug}/exports"
+    assert (await client.get(f"{base}/..%2Fx")).status_code in (400, 404)
+    assert (await client.get(f"{base}/{'a' * 24}")).status_code == 404
+
+
+async def test_export_dedupes_original_and_crop_names(client, project_with_frames: Project):
+    name = "ep01__s000_t001_f000010"
+    Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8)).save(
+        project_with_frames.kept_dir / f"{name}_crop.png")
+    resp = await client.post(
+        f"/api/projects/{project_with_frames.slug}/frames/bulk-export",
+        json={"filenames": [name, f"{name}_crop"]})
+    import io
+    import zipfile
+
+    names = zipfile.ZipFile(io.BytesIO(resp.content)).namelist()
+    assert sorted(names) == [f"{name}.png", f"{name}.txt"]
+    assert resp.headers["x-neme-exported"] == "1"
+
+
+async def test_bulk_export_leaves_no_temp_files_behind(client, project_with_frames: Project, app):
+    await client.post(
+        f"/api/projects/{project_with_frames.slug}/frames/bulk-export",
+        json={"filenames": ["ep01__s000_t001_f000010"]})
+    left = list((app.state.state_dir / "exports").glob("*.zip"))
+    assert left == []
+
+
+async def test_list_frames_survives_torn_metadata_tail(client, project_with_frames: Project):
+    with open(project_with_frames.metadata_path, "ab") as f:
+        f.write(b'{"filename": "x", "kept": tr\x00\x00')
+    resp = await client.get(f"/api/projects/{project_with_frames.slug}/frames")
+    assert resp.status_code == 200
+    assert resp.json()["count"] == 2
+
+
+# ---- Fase 6: the SQLite index follows every edit made in the grid -----------------------
+
+async def test_ui_edits_keep_the_sqlite_index_in_step(client, project_with_frames: Project):
+    from neme_anima.storage import db
+
+    p = project_with_frames
+    db.rebuild_all(p)
+    assert db.verify(p) == []
+    a, b = "ep01__s000_t001_f000010", "ep02__s000_t001_f000020"
+    assert (await client.delete(f"/api/projects/{p.slug}/frames/{a}")).status_code == 204
+    with db.connect(p.db_path) as conn:
+        assert conn.execute("SELECT 1 FROM detections WHERE filename=?", (a,)).fetchone() is None
+    assert db.verify(p) == []  # no db-rebuild needed
+    resp = await client.post(f"/api/projects/{p.slug}/frames/bulk-delete", json={"filenames": [b]})
+    assert resp.status_code == 200
+    with db.connect(p.db_path) as conn:
+        assert conn.execute("SELECT 1 FROM detections WHERE filename=?", (b,)).fetchone() is None
+    assert db.verify(p) == []
+
+
+async def test_deleting_rejected_updates_index_and_clusters(client, tmp_path):
+    from neme_anima.storage import cluster_store as cs
+    from tests.test_phase6 import clustered
+
+    p = clustered(tmp_path / "c")
+    client._transport.app.state.registry.register(p)
+    assert sum(c["members"] for c in cs.list_clusters(p)) == 8
+    resp = await client.delete(f"/api/projects/{p.slug}/output/rejected")
+    assert resp.status_code == 200 and resp.json()["deleted"] == 8
+    assert cs.list_clusters(p) == []  # their members are gone, so are the empty clusters

@@ -7,6 +7,19 @@
   import { viewStore } from "$lib/stores/view.svelte";
   import FrameThumb from "./FrameThumb.svelte";
   import FullSizeModal from "./FullSizeModal.svelte";
+  import CategoryTabs from "./CategoryTabs.svelte";
+  import DiscoveredView from "./DiscoveredView.svelte";
+  import LowQualityView from "./LowQualityView.svelte";
+  import { detectionsStore } from "$lib/stores/detections.svelte";
+
+  const activeSlug = $derived(projectsStore.active?.slug ?? null);
+
+  // Category counts follow the project and any change to the matched grid (delete, move, ...).
+  $effect(() => {
+    void framesStore.items.length;
+    if (activeSlug) void detectionsStore.refresh(activeSlug);
+    else detectionsStore.clear();
+  });
 
   let previewIndex = $state<number | null>(null);
 
@@ -175,6 +188,24 @@
   });
 </script>
 
+<div class="mt-4 flex flex-wrap items-center gap-3">
+  <CategoryTabs />
+  {#if projectsStore.active?.inside_code_folder}
+    <span
+      class="px-2 py-1 rounded border border-amber-700/60 bg-amber-950/40 text-[11px] text-amber-200"
+      title="Replacing or re-installing the program can destroy this project"
+    >
+      This project is inside the program folder. Move it:
+      <code>neme-anima project move &lt;project folder&gt; &lt;new folder&gt;</code>
+    </span>
+  {/if}
+</div>
+
+{#if viewStore.framesCategory === "discovered" && activeSlug}
+  <DiscoveredView slug={activeSlug} />
+{:else if viewStore.framesCategory === "low_quality" && activeSlug}
+  <LowQualityView slug={activeSlug} />
+{:else}
 <div
   class="mt-4 relative"
   ondragenter={onDragEnter}
@@ -232,6 +263,7 @@
     </div>
   {/if}
 </div>
+{/if}
 
 {#if previewIndex !== null && framesStore.items[previewIndex]}
   <FullSizeModal

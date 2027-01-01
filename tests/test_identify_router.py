@@ -1,7 +1,7 @@
 """Tests for MultiCharacterRouter — the multi-character routing layer.
 
 Pure-routing logic is exercised here without loading CCIP: we patch the
-``score_tracklet`` method on each underlying ``Identifier`` so the router
+``score_features`` method on each underlying ``Identifier`` so the router
 sees pre-canned distances and we can assert the routing decision.
 """
 
@@ -20,11 +20,28 @@ from neme_anima.detect import Detection, DetectionKind
 from neme_anima.identify import (
     Identifier,
     MultiCharacterRouter,
+    TrackletFeatures,
     TrackletScore,
     Verdict,
 )
 from neme_anima.track import TrackedDetection, Tracklet
 from neme_anima.video import Video
+
+
+@pytest.fixture(autouse=True)
+def _no_ccip_weights(monkeypatch):
+    """Routing logic only: reference encoding and tracklet feature extraction are
+    stubbed, so these tests need neither CCIP weights nor the network."""
+    import imgutils.metrics as m
+
+    monkeypatch.setattr(m, "ccip_extract_feature",
+                        lambda img, *a, **k: np.zeros(768, dtype=np.float32))
+    monkeypatch.setattr(
+        "neme_anima.identify.extract_tracklet_features",
+        lambda tracklet, video, cfg: TrackletFeatures(
+            tracklet.scene_idx, tracklet.tracklet_id, (0, 4, 8),
+            (True, True, True), np.zeros((3, 768), dtype=np.float32)),
+    )
 
 
 @pytest.fixture
@@ -88,11 +105,11 @@ def test_route_picks_lowest_median_distance(
         "mio": _stub_score(0.18, Verdict.KEEP_MEDIUM),
     }
 
-    def fake_score(self, tracklet, video):
+    def fake_score(self, tf):
         slug = next(s for s, ident in router._identifiers.items() if ident is self)
         return side_effects[slug]
 
-    with patch.object(Identifier, "score_tracklet", new=fake_score):
+    with patch.object(Identifier, "score_features", new=fake_score):
         routed = router.route_tracklet(tracklet, video)
 
     assert routed.character_slug == "yui"
@@ -117,11 +134,11 @@ def test_route_rejects_when_all_above_loose_threshold(
         "mio": _stub_score(0.40, Verdict.REJECT),
     }
 
-    def fake_score(self, tracklet, video):
+    def fake_score(self, tf):
         slug = next(s for s, ident in router._identifiers.items() if ident is self)
         return side_effects[slug]
 
-    with patch.object(Identifier, "score_tracklet", new=fake_score):
+    with patch.object(Identifier, "score_features", new=fake_score):
         routed = router.route_tracklet(tracklet, video)
 
     assert routed.character_slug is None
@@ -171,7 +188,7 @@ def test_single_character_routing_identical_to_legacy(
 
     fake = _stub_score(0.05, Verdict.KEEP_HIGH)
 
-    with patch.object(Identifier, "score_tracklet", return_value=fake):
+    with patch.object(Identifier, "score_features", return_value=fake):
         routed = router.route_tracklet(tracklet, video)
 
     assert routed.character_slug == "only"

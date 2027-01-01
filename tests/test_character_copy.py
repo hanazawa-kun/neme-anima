@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from neme_anima.storage.character_copy import (
-    CopyReport, copy_character_to_project,
+    copy_character_to_project,
 )
 from neme_anima.storage.metadata import FrameRecord, MetadataLog
 from neme_anima.storage.project import Character, Project, RefImage
@@ -50,7 +50,6 @@ def _seed_character(
     ``frames`` is a list of (filename_stem, video_stem, sidecar_text). Each
     frame writes the PNG, the optional sidecar, and a metadata row.
     """
-    from neme_anima.storage.project import Character as _C  # type: ignore
 
     if slug is None:
         slug = name.lower().replace(" ", "-")
@@ -97,12 +96,11 @@ def test_clean_copy_moves_everything(tmp_path):
         refs={"sora.png": b"\x89PNG-sora"},
         frames=[("ep01__a", "ep01", "tag1\n"), ("ep01__b", "ep01", "tag2\n")],
     )
-    # Set core_tags + multiply on the source character to verify travel.
+    # Set core_tags on the source character to verify travel.
     src_char = src.character_by_slug("sora")
     src_char.core_tags = ["red eyes"]
     src_char.core_tags_enabled = True
     src_char.core_tags_freq_threshold = 0.42
-    src_char.multiply = 1.5
     src.save()
 
     dst = _make_project(tmp_path / "dst", "dst")
@@ -118,7 +116,6 @@ def test_clean_copy_moves_everything(tmp_path):
     assert new_char.core_tags == ["red eyes"]
     assert new_char.core_tags_enabled is True
     assert new_char.core_tags_freq_threshold == 0.42
-    assert new_char.multiply == 1.5
 
     # Refs.
     assert len(new_char.refs) == 1

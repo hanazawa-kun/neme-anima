@@ -23,6 +23,10 @@ class FramesStore {
   // stays in step with moves/deletes/uploads/crops that re-list the grid.
   unsortedTotal = $state<number>(0);
   loading = $state(false);
+  /** Slug of the project `items` belong to. Thumbnail URLs use THIS, not the active project:
+   *  right after a project switch the old items are still on screen for a moment, and building
+   *  their URLs from the new project made hundreds of 404s (Fase 3 note, 753 responses). */
+  itemsSlug = $state<string | null>(null);
   selection = new SelectionModel();
   selectionVersion = $state(0); // bump to force reactivity for selection changes
   // One per-filename state map (was three separate Map/Set fields). Svelte 5's
@@ -49,6 +53,7 @@ class FramesStore {
   // shows the new pixels instead of the browser's cached copy. Reset only when
   // the active project changes (see `#lastSlug`).
   cropVersions = $state<Map<string, number>>(new Map());
+  #refreshToken = 0;
   #lastSlug: string | null = null;
 
   /** Current state for a filename, or the zero state if none recorded yet. */
@@ -61,15 +66,22 @@ class FramesStore {
     opts: { source?: string; query?: string; characterSlug?: string } = {},
   ) {
     this.loading = true;
+    const mine = ++this.#refreshToken;
     // Crop cache-bust counters are per-project, not per-view — only clear them
     // when the project itself changes so a filter switch doesn't drop a bump.
     if (slug !== this.#lastSlug) {
       this.cropVersions = new Map();
       this.#lastSlug = slug;
+      // Another project: drop the old grid NOW so none of its tiles can request images
+      // under the new project's slug while the list is loading.
+      this.items = [];
+      this.itemsSlug = null;
     }
     try {
       const page = await api.listFrames(slug, opts);
+      if (slug !== this.#lastSlug) return; // another project was opened meanwhile
       this.items = page.items;
+      this.itemsSlug = slug;
       this.totalInView = page.total;
       this.unsortedTotal = page.unsorted_total ?? 0;
       // Drop the per-filename state map on refresh — a different filter or
@@ -77,7 +89,9 @@ class FramesStore {
       // stale bump or a stranded spinner to leak into a fresh view.
       this.states = new Map();
     } finally {
-      this.loading = false;
+      // Only the newest refresh may end the loading state; an older, slower response must
+      // not hide the spinner of the request that is still running.
+      if (mine === this.#refreshToken) this.loading = false;
     }
   }
 

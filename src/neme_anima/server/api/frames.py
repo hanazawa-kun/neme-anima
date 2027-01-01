@@ -6,21 +6,29 @@ import asyncio
 import io
 import json
 import logging
+import os
 import re
 import secrets
+import sys
+import tempfile
+import time
 import zipfile
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
+from neme_anima.fsutil import safe_unlink
 from neme_anima.server.api import deps
+from neme_anima.storage import cluster_store, db
 from neme_anima.storage.metadata import FrameRecord, MetadataLog
 from neme_anima.storage.project import CROP_SUFFIX, Project
 from neme_anima.storage.sidecar import read_sidecar, update_sidecar
 from neme_anima.tag import split_sidecar
 from neme_anima.tag_vocabulary import tag_vocabulary_path
+from neme_anima.thumbs import ThumbnailError, get_or_create_thumbnail
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +74,29 @@ class CropBody(BaseModel):
     height: int
 
 
+def _validate_frame_name(filename: str) -> str:
+    """Reject frame names that could escape ``kept/`` or hit odd NTFS names.
+
+    ``/`` is already excluded by routing, but on Windows ``\\`` is also a path
+    separator, so a name like ``..%5C..%5Cproject.json`` would otherwise walk
+    out of the folder. ``:`` is rejected on Windows because it addresses NTFS
+    alternate data streams (``name:stream``).
+    """
+    bad = {"/", "\\", "\x00"}
+    if sys.platform == "win32":
+        bad.add(":")
+    if (
+        not filename
+        or filename in {".", ".."}
+        or any(ch in filename for ch in bad)
+        or ".." in filename.replace("\\", "/").split("/")
+    ):
+        raise HTTPException(status_code=400, detail="invalid frame filename")
+    return filename
+
+
 def _frame_paths(project: Project, filename: str) -> tuple[Path, Path]:
+    _validate_frame_name(filename)
     return (project.kept_dir / f"{filename}.png",
             project.kept_dir / f"{filename}.txt")
 
@@ -108,7 +138,7 @@ UNSORTED_FILTER_SENTINEL = "__unsorted__"
 
 
 @router.get("/{slug}/frames")
-async def list_frames(
+def list_frames(  # sync on purpose: heavy file IO must not block the event loop
     project: Project = Depends(deps.get_project),  # noqa: B008
     source: str | None = Query(None),
     kept_only: bool = Query(True),
@@ -243,14 +273,49 @@ def _sidecar_flags(txt_path: Path) -> dict[str, bool]:
     return {"has_tags": bool(danbooru), "has_description": bool(description)}
 
 
+# Revalidate with ETag/Last-Modified (304 is cheap locally); a re-crop
+# overwrites the file at the same URL, so never serve stale pixels blindly.
+_REVALIDATE = {"Cache-Control": "private, no-cache"}
+
+
+def _kept_png(root: Path, filename: str) -> Path:
+    _validate_frame_name(filename)
+    return root / "output" / "kept" / f"{filename}.png"
+
+
 @router.get("/{slug}/frames/{filename}/image")
 async def get_frame_image(
-    filename: str, project: Project = Depends(deps.get_project),  # noqa: B008
+    filename: str, root: Path = Depends(deps.get_project_root),  # noqa: B008
 ) -> FileResponse:
-    png, _ = _frame_paths(project, filename)
-    if not png.exists():
+    png = _kept_png(root, filename)
+    if not png.is_file():
         raise HTTPException(status_code=404, detail="frame not found")
-    return FileResponse(png, media_type="image/png")
+    return FileResponse(png, media_type="image/png", headers=_REVALIDATE)
+
+
+@router.get("/{slug}/frames/{filename}/thumb")
+async def get_frame_thumb(
+    filename: str,
+    size: int = Query(256, ge=32, le=1024),
+    root: Path = Depends(deps.get_project_root),  # noqa: B008
+) -> FileResponse:
+    """Small cached JPEG for the grid (≈20-40 KB instead of a ~1.5 MB PNG).
+
+    Failure is explicit: a JSON 422 naming the reason, which the UI shows as a
+    tooltip on its placeholder tile (never a silent blank image).
+    """
+    png = _kept_png(root, filename)
+    if not png.is_file():
+        raise HTTPException(status_code=404, detail="frame not found")
+    try:
+        thumb = await asyncio.to_thread(
+            get_or_create_thumbnail, png, root / ".thumbs" / "frames", size,
+            background=(0, 0, 0),
+        )
+    except ThumbnailError as e:
+        logger.warning("frame thumbnail failed: %s", e)
+        raise HTTPException(status_code=422, detail=f"thumbnail failed: {e}") from e
+    return FileResponse(thumb, media_type="image/jpeg", headers=_REVALIDATE)
 
 
 @router.get("/{slug}/frames/{filename}/tags")
@@ -315,6 +380,19 @@ async def put_description(
     return {"text": body.text}
 
 
+def _index_after_edit(project: Project, filenames: list[str]) -> None:
+    """Keep the SQLite index in step with a UI edit (Fase 6). Crop derivatives
+    (``*_crop``) have no index row of their own. A failure is logged, never raised: the
+    edit on disk already happened and ``project db-rebuild`` repairs the index."""
+    names = [n for n in filenames if n and not n.endswith(CROP_SUFFIX)]
+    if names and db.safe_sync(project, names):
+        try:
+            cluster_store.finish(project)
+        except Exception as exc:  # noqa: BLE001 - clusters follow on the next edit
+            logger.warning("clusters not refreshed after an edit (%s: %s)",
+                           type(exc).__name__, exc)
+
+
 def _cleanup_crop_artifacts(project: Project, filename: str) -> None:
     """Remove crop-related siblings for a frame being deleted.
 
@@ -331,22 +409,23 @@ def _cleanup_crop_artifacts(project: Project, filename: str) -> None:
         parent = filename[: -len(CROP_SUFFIX)]
         spec = project.kept_dir / f"{parent}.crop.json"
         if spec.is_file():
-            spec.unlink()
+            safe_unlink(spec)
         return
     deriv_png, deriv_txt, spec = _crop_paths(project, filename)
     for p in (deriv_png, deriv_txt, spec):
         if p.is_file():
-            p.unlink()
+            safe_unlink(p)
 
 
 @router.delete("/{slug}/frames/{filename}", status_code=204)
 async def delete_frame(filename: str, project: Project = Depends(deps.get_project)) -> Response:  # noqa: B008
     png, txt = _frame_paths(project, filename)
     if png.exists():
-        png.unlink()
+        safe_unlink(png)
     if txt.exists():
-        txt.unlink()
+        safe_unlink(txt)
     _cleanup_crop_artifacts(project, filename)
+    _index_after_edit(project, [filename])
     return Response(status_code=204)
 
 
@@ -357,13 +436,14 @@ async def bulk_delete(body: BulkDeleteBody, project: Project = Depends(deps.get_
     for filename in body.filenames:
         png, txt = _frame_paths(project, filename)
         if png.exists():
-            png.unlink()
+            safe_unlink(png)
             deleted += 1
         else:
             skipped.append({"filename": filename, "reason": "not found on disk"})
         if txt.exists():
-            txt.unlink()
+            safe_unlink(txt)
         _cleanup_crop_artifacts(project, filename)
+    _index_after_edit(project, list(body.filenames))
     return {"deleted": deleted, "total": len(body.filenames), "skipped": skipped}
 
 
@@ -516,32 +596,131 @@ async def bulk_retag_llm(body: BulkRetagBody, project: Project = Depends(deps.ge
     }
 
 
-@router.post("/{slug}/frames/bulk-export")
-async def bulk_export(
-    body: BulkRetagBody, project: Project = Depends(deps.get_project),  # noqa: B008
-) -> StreamingResponse:
-    """Zip selected frames as kohya-style image/caption pairs for download.
+_EXPORT_MAX_AGE_SECONDS = 3600
+_EXPORT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
-    Same image-resolution rule as the retag paths: the crop derivative when
-    one exists, else the original. Both files in a pair are written under the
-    effective (original) base name so a `_crop` filename never leaks into the
-    export. A missing sidecar becomes an empty ``.txt`` rather than being
-    skipped, so every image in the zip has a same-named caption file.
+
+def _exports_dir(request: Request) -> Path:
+    d = Path(request.app.state.state_dir) / "exports"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _purge_old_exports(directory: Path) -> None:
+    """Delete export zips older than an hour (best effort, never raises)."""
+    cutoff = time.time() - _EXPORT_MAX_AGE_SECONDS
+    try:
+        for p in directory.glob("*.zip"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    safe_unlink(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _build_export_zip(project: Project, filenames: list[str], dest: Path) -> dict:
+    """Write the kohya-style image/caption zip to ``dest`` (blocking; run in a thread).
+
+    * ``ZIP_STORED``: PNG is already deflate-compressed, so DEFLATE burned a
+      CPU core for ~0 % size gain (the old version also buffered the whole
+      archive in RAM). The captions are a few hundred bytes each.
+    * Duplicate base names (``a`` and ``a_crop`` both map to ``a``) are written
+      once so the archive never contains two entries with the same name.
     """
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for filename in body.filenames:
+    exported = 0
+    missing: list[str] = []
+    seen: set[str] = set()
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for filename in filenames:
             png, txt, eff = _resolve_tag_target(project, filename)
-            if not png.is_file():
+            if eff in seen:
                 continue
+            if not png.is_file():
+                missing.append(filename)
+                continue
+            seen.add(eff)
             zf.write(png, arcname=f"{eff}.png")
             text = txt.read_text(encoding="utf-8") if txt.is_file() else ""
             zf.writestr(f"{eff}.txt", text)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{project.slug}-export.zip"'},
+            exported += 1
+    return {"count": exported, "missing": missing, "size": dest.stat().st_size}
+
+
+@router.post("/{slug}/frames/export-prepare")
+async def export_prepare(
+    body: BulkRetagBody, request: Request,
+    project: Project = Depends(deps.get_project),  # noqa: B008
+) -> dict:
+    """Build the zip on disk and return a download token.
+
+    The browser then downloads ``GET .../exports/{token}`` natively, so it
+    streams straight to disk with a real progress bar instead of buffering the
+    whole archive in a JS ``Blob`` (which doubled RAM and froze the tab).
+    """
+    directory = _exports_dir(request)
+    await asyncio.to_thread(_purge_old_exports, directory)
+    token = secrets.token_urlsafe(18)
+    dest = directory / f"{token}.zip"
+    try:
+        info = await asyncio.to_thread(_build_export_zip, project, body.filenames, dest)
+    except BaseException:
+        safe_unlink(dest)
+        raise
+    if info["count"] == 0:
+        safe_unlink(dest)
+        raise HTTPException(
+            status_code=404,
+            detail=f"none of the {len(body.filenames)} selected frame(s) exist on disk",
+        )
+    return {"token": token, **info}
+
+
+@router.get("/{slug}/exports/{token}")
+async def export_download(
+    token: str, request: Request,
+    project: Project = Depends(deps.get_project),  # noqa: B008
+) -> FileResponse:
+    if not _EXPORT_TOKEN_RE.match(token):
+        raise HTTPException(status_code=400, detail="invalid export token")
+    path = _exports_dir(request) / f"{token}.zip"
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="export expired or already removed; run the export again",
+        )
+    return FileResponse(
+        path, media_type="application/zip", filename=f"{project.slug}-export.zip",
+    )
+
+
+@router.post("/{slug}/frames/bulk-export")
+async def bulk_export(
+    body: BulkRetagBody, request: Request,
+    project: Project = Depends(deps.get_project),  # noqa: B008
+) -> FileResponse:
+    """Zip selected frames as kohya-style image/caption pairs (single request).
+
+    Kept for API compatibility and scripts; the web UI uses
+    ``export-prepare`` + ``exports/{token}``. Same image-resolution rule as the
+    retag paths: the crop derivative when one exists, else the original. A
+    missing sidecar becomes an empty ``.txt``. The archive is built on a worker
+    thread into a temp file (not a RAM buffer) and removed after it is sent.
+    """
+    directory = _exports_dir(request)
+    fd, name = tempfile.mkstemp(suffix=".zip", dir=directory)
+    os.close(fd)
+    dest = Path(name)
+    try:
+        info = await asyncio.to_thread(_build_export_zip, project, body.filenames, dest)
+    except BaseException:
+        safe_unlink(dest)
+        raise
+    return FileResponse(
+        dest, media_type="application/zip", filename=f"{project.slug}-export.zip",
+        headers={"X-Neme-Exported": str(info["count"]), "X-Neme-Missing": str(len(info["missing"]))},
+        background=BackgroundTask(safe_unlink, dest),
     )
 
 
@@ -730,6 +909,7 @@ def _crop_paths(project: Project, original_filename: str) -> tuple[Path, Path, P
     file existence check. Naming it with a dot prefix to ``crop`` keeps it
     clearly separate from any tag .txt sidecar.
     """
+    _validate_frame_name(original_filename)
     crop_base = f"{original_filename}{CROP_SUFFIX}"
     return (
         project.kept_dir / f"{crop_base}.png",
@@ -799,7 +979,7 @@ async def crop_frame_endpoint(
     # Remove any legacy `<name>_crop.txt` left over from earlier versions
     # so the trainer-staging step doesn't see a phantom paired sidecar.
     if out_txt.exists():
-        out_txt.unlink()
+        safe_unlink(out_txt)
 
     spec_path.write_text(
         json.dumps({"x": x, "y": y, "width": w, "height": h}),
@@ -994,6 +1174,7 @@ async def ingest_kept_image(
         character_slug=target_slug,
     )
     MetadataLog(project.metadata_path).append(rec)
+    _index_after_edit(project, [rec.filename])
     return _record_to_dict(rec, project), llm_error
 
 
@@ -1114,6 +1295,7 @@ async def move_frame_to_character(
     if rec is None:
         raise HTTPException(status_code=404, detail="frame metadata not found")
     moved = _append_moved_record(project, rec, body.character_slug)
+    _index_after_edit(project, [moved.filename])
     return _record_to_dict(moved, project)
 
 
@@ -1126,6 +1308,7 @@ async def bulk_move_to_character(
     moved = 0
     missing: list[str] = []
     skipped: list[dict] = []
+    moved_names: list[str] = []
     for fn in body.filenames:
         rec = _find_record(project, fn)
         if rec is None:
@@ -1133,7 +1316,9 @@ async def bulk_move_to_character(
             skipped.append({"filename": fn, "reason": "frame metadata not found"})
             continue
         _append_moved_record(project, rec, body.character_slug)
+        moved_names.append(fn)
         moved += 1
+    _index_after_edit(project, moved_names)
     return {"moved": moved, "missing": missing,
             "total": len(body.filenames), "skipped": skipped}
 
@@ -1163,9 +1348,11 @@ def _duplicate_for_character(
     dst_txt = project.kept_dir / f"{base}.txt"
     dst_png.write_bytes(src_png.read_bytes())
     if src_txt.is_file():
-        dst_txt.write_text(src_txt.read_text(encoding="utf-8"), encoding="utf-8")
+        dst_txt.write_text(
+            src_txt.read_text(encoding="utf-8"), encoding="utf-8", newline="\n",
+        )
     else:
-        dst_txt.write_text("\n", encoding="utf-8")
+        dst_txt.write_text("\n", encoding="utf-8", newline="\n")
 
     new_rec = FrameRecord(
         filename=base,
@@ -1200,6 +1387,7 @@ async def duplicate_frame_for_character(
         new_rec = _duplicate_for_character(project, rec, body.character_slug)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
+    _index_after_edit(project, [new_rec.filename])
     return _record_to_dict(new_rec, project)
 
 
@@ -1226,5 +1414,6 @@ async def bulk_duplicate_for_character(
             skipped.append({"filename": fn, "reason": str(e)})
             continue
         duplicated.append(new_rec.filename)
+    _index_after_edit(project, duplicated)
     return {"duplicated": duplicated, "missing": missing,
             "total": len(body.filenames), "skipped": skipped}

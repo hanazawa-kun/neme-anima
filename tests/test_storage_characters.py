@@ -16,7 +16,6 @@ import pytest
 
 from neme_anima.storage.project import (
     DEFAULT_CHARACTER_SLUG,
-    Character,
     Project,
     _slugify_character_name,
 )
@@ -44,7 +43,7 @@ def _legacy_project_json(
                 "model": "", "prompt": "", "api_key": ""},
         "training": training or {},
     }
-    (root / "project.json").write_text(json.dumps(out, indent=2))
+    (root / "project.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     return root / "project.json"
 
 
@@ -64,7 +63,8 @@ def test_create_seeds_one_default_character(tmp_path: Path):
 def test_load_legacy_project_synthesizes_default_character(tmp_path: Path):
     """A pre-multi-character project.json (top-level refs/training, no
     ``characters`` array) loads into a single default character carrying the
-    legacy refs and training so existing projects open unchanged."""
+    legacy refs; a legacy ``training`` block is ignored (the trainer was
+    removed) rather than breaking the load."""
     root = tmp_path / "legacy"
     _legacy_project_json(
         root=root, name="Yui",
@@ -80,10 +80,8 @@ def test_load_legacy_project_synthesizes_default_character(tmp_path: Path):
     assert c.name == "Yui"
     assert len(c.refs) == 1
     assert c.refs[0].path == "/abs/path/yui_face.png"
-    # Training fields survive the migration so the user's training settings
-    # don't reset to defaults on first open under the new code.
-    assert c.training.preset == "character"
-    assert c.training.rank == 64
+    # The legacy trainer settings are dropped, not carried over.
+    assert not hasattr(c, "training")
 
 
 def test_load_legacy_excluded_refs_list_migrates_to_dict(tmp_path: Path):
@@ -126,20 +124,16 @@ def test_load_legacy_empty_excluded_refs_normalizes_to_empty_dict(tmp_path: Path
 
 def test_save_round_trips_characters(tmp_path: Path):
     """Adding a second character and persisting the project — the round-trip
-    must preserve slug, name, refs, trigger token, and training overrides."""
+    must preserve slug, name, refs, and trigger token."""
     p = Project.create(tmp_path / "p", name="K-On!")
     c2 = p.add_character(name="Mio")
     c2.trigger_token = "mio_kon"
-    c2.training.preset = "character"
-    c2.training.rank = 64
     p.save()
 
     reloaded = Project.load(p.root)
     assert [c.slug for c in reloaded.characters] == [DEFAULT_CHARACTER_SLUG, "mio"]
     assert reloaded.characters[1].name == "Mio"
     assert reloaded.characters[1].trigger_token == "mio_kon"
-    assert reloaded.characters[1].training.preset == "character"
-    assert reloaded.characters[1].training.rank == 64
 
 
 def test_add_character_uniquifies_colliding_slugs(tmp_path: Path):
@@ -252,15 +246,6 @@ def test_project_refs_property_aliases_default_character(tmp_path: Path):
     assert p.refs == p.characters[0].refs
 
 
-def test_project_training_property_aliases_default_character(tmp_path: Path):
-    """The legacy ``project.training`` accessor reads + writes the default
-    character's training config; the existing TrainingConfig UI flows
-    against it untouched."""
-    p = Project.create(tmp_path / "p", name="show")
-    p.training.rank = 128
-    assert p.characters[0].training.rank == 128
-
-
 def test_slugify_character_name_handles_unicode_and_punctuation():
     """Slugs are filesystem-safe ASCII; unicode + punctuation collapse to
     single hyphens, leading/trailing hyphens are stripped."""
@@ -269,13 +254,3 @@ def test_slugify_character_name_handles_unicode_and_punctuation():
     assert _slugify_character_name("---weird name---") == "weird-name"
     assert _slugify_character_name("") == "character"
     assert _slugify_character_name("ユイ") == "character"
-
-
-def test_character_dataclass_default_training_is_independent_per_instance():
-    """Two characters' training configs must not share a single mutable
-    instance — the dataclass uses default_factory, but a regression here
-    would silently couple every character's config."""
-    a = Character(slug="a", name="A")
-    b = Character(slug="b", name="B")
-    a.training.rank = 99
-    assert b.training.rank != 99

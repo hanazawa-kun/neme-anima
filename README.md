@@ -1,12 +1,11 @@
 # Neme-Anima
 
-A three-step character LoRA builder:
+A two-step character dataset builder for anime LoRAs, running natively on Windows 11 (no WSL, no emulator):
 
 1. Extract crops of one or more characters from a video using reference images.
 2. Auto-tag each crop with WD14 danbooru tags and natural-language captions, then reorganize the dataset from the UI.
-3. Train a LoRA per character on Anima with the parameters already wired in.
 
-The extractor and tagger are model-agnostic and produce output sized for kohya-ss / OneTrainer / sd-scripts on SDXL-class anime models (Pony, Illustrious, NoobAI, vanilla SDXL). The trainer targets Anima.
+The output (`.png` + kohya-style `.txt`) is ready for any external trainer (kohya-ss, OneTrainer, sd-scripts, diffusion-pipe, ...). This fork has no built-in trainer.
 
 <p align="center"><img src="docs/chie.png" alt="Result with a Chie LoRA applied to Anima" width="50%"></p>
 
@@ -18,7 +17,7 @@ For each video:
 2. DeepGHS YOLO (via `imgutils`) detects characters per frame.
 3. ByteTrack links detections into per-shot tracklets.
 4. CCIP matches tracklets to each character's reference images and assigns tracklets to whichever character scores best (or rejects them if no character matches).
-5. 1–3 frames per kept tracklet are picked by sharpness, visibility, and aspect ratio.
+5. 1-3 frames per kept tracklet are picked by sharpness, visibility, and aspect ratio.
 6. Each pick is cropped at longest-side 1024 with the original background.
 7. CCIP runs over the kept crops a second time to drop near-duplicates inside a sliding window.
 8. WD14 EVA02-Large v3 writes a kohya-style `.txt` next to each `.png`.
@@ -27,105 +26,141 @@ Detections and tracklets are cached so threshold re-runs skip the slow stages.
 
 ## Requirements
 
-System packages (`install_and_run.sh` installs these via apt on Debian/Ubuntu/WSL2; install manually on other distros):
+- Windows 11 24H2, 64-bit (Windows 10 64-bit also works)
+- NVIDIA GPU, 4 GB VRAM minimum, 8 GB comfortable; driver 580 or newer (CUDA 13 builds of PyTorch and ONNX Runtime, which support RTX 20/30/40 and the RTX 50-series including the RTX 5090; no separate CUDA Toolkit install is needed)
+- About 10 GB free disk for Python packages plus about 2.8 GB of model weights
 
-- `ffmpeg` (used by the UI for video thumbnails, segment previews, and probing)
-- `git` (used to clone the trainer)
-
-For the extractor/tagger:
-
-- NVIDIA GPU, 4 GB VRAM minimum, 8 GB comfortable
-
-For the trainer:
-
-- Linux / WSL2 with CUDA 12.4+
-- NVIDIA GPU, 6 GB VRAM minimum, 18 GB for full res LoRA
+The installer sets up everything else with `winget`: Visual C++ runtime, `uv`, Node.js LTS and `ffmpeg`.
 
 ## One-click install and run
 
-```sh
+```bat
 git clone https://github.com/negaga53/neme-anima.git
 cd neme-anima
-bash install_and_run.sh
+install_and_run.bat
 ```
 
-The script installs `uv` and Node.js if they aren't already on the system, syncs the Python deps, builds the frontend, clones `tdrussell/diffusion-pipe` into `~/diffusion-pipe` and sets up its Python 3.12 venv, downloads the three Anima training weights (~14 GB) from HuggingFace, prefills the four trainer paths in the UI's Settings tab, downloads the danbooru tag list used for tag autocomplete, and starts the server.
+Or double-click `install_and_run.bat` in Explorer. It runs `install_and_run.ps1` with a process-local execution-policy bypass (nothing system-wide changes), builds the web UI, downloads the danbooru tag list and starts the server.
 
-Re-running it is safe (will skip anything already in place). To update an existing one-click install, run `git pull --ff-only` and then run `bash install_and_run.sh` again; the script rebuilds the web UI.
+Re-running is safe: finished steps are skipped. After `git pull`, run it again to update dependencies and rebuild the UI. Next time, just double-click `start.bat`.
 
-Useful environment overrides:
+Options for `install_and_run.ps1`: `-NoLaunch` (install only), `-SkipTags` (skip the tag-list download).
 
-| Variable | Default | What it does |
-|---|---|---|
-| `DIFFUSION_PIPE_DIR` | `~/diffusion-pipe` | Where to clone diffusion-pipe |
-| `DIFFUSION_PIPE_PYTHON` | `3.12` | Python interpreter/version for diffusion-pipe's venv |
-| `MODELS_DIR` | `~/.cache/neme-anima/models` | Where to put the downloaded weights |
-| `SKIP_MODELS=1` | off | Skip the 14 GB weight download |
-| `SKIP_TAGS=1` | off | Skip the danbooru tag-list download (autocomplete) |
-| `SKIP_LAUNCH=1` | off | Install everything, but don't start the UI at the end |
+Keep the repo in a short path such as `C:\neme-anima`. PyTorch has deeply nested folders, and Windows long-path support is off by default; the installer warns if it is.
 
-Linux / WSL2 only. On Linux, Node.js is installed through apt (with sudo) when available, and through nvm otherwise.
+### Installer troubleshooting
 
-## Manual install / After updating
+**Stops at step 5/7 with `uv.exe : Using Python ... environment at: ...` / `NativeCommandError`.**
+Seen when the folder has no `.venv` yet (new copy or fresh unzip). `uv pip list` printed a notice
+to stderr, and Windows PowerShell 5.1 treated it as a fatal error. Fixed in Fase 6.3: update
+`install_and_run.ps1` and run `install_and_run.bat` again.
 
-```sh
+When editing the installer: call native commands whose stderr must be hidden through
+`Invoke-Quiet`, and give every `uv pip` command `--python $VenvPython`.
+`tests/test_installer_script.py` checks both.
+
+## Manual install
+
+```powershell
+winget install astral-sh.uv OpenJS.NodeJS.LTS Gyan.FFmpeg
 uv sync --group gpu
-```
-
-First run downloads ~2.8 GB of weights (anime YOLOv8 person + face, CCIP, isnetis/anime-seg, WD14 with embeddings, CLIP base) to `~/.cache/huggingface/hub/`.
-
-Download the danbooru tag list used by the tag-editor autocomplete (one-time, ~5 MB into `~/.neme-anima/`):
-
-```sh
+cd frontend; npm ci; npm run build; cd ..
 uv run neme-anima tags fetch
+uv run neme-anima ui
 ```
+
+First run downloads about 2.8 GB of weights (anime YOLOv8 person + face, CCIP, isnetis/anime-seg, WD14 with embeddings, CLIP base) to `%USERPROFILE%\.cache\huggingface\hub\`.
+
+### Windows notes
+
+- If ffmpeg is installed but not found, open a new terminal, or set `NEME_FFMPEG_DIR` to the folder containing `ffmpeg.exe` and `ffprobe.exe`.
+- Paths can be pasted as `C:\Users\me\ep01.mkv`, `C:/...`, `"quoted"`, `file:///C:/...` or a UNC share (`\\nas\anime\ep01.mkv`).
+- The project pins PyTorch 2.9+ with CUDA 13 (`pytorch-cu130` index) and `onnxruntime-gpu` 1.32+ (also CUDA 13), so both share one set of CUDA DLLs and Blackwell (sm_120) kernels are present. `uv.lock` is generated by the first `uv sync`.
+- Run `doctor.bat` (or `uv run --no-sync neme-anima doctor`) to self-test pyarrow/parquet, ONNX Runtime GPU, PyTorch CUDA and a real GPU inference. The installer runs it and repairs the usual problems (CUDA runtime wheels via the `cuda-libs` group, pyarrow reinstall) automatically.
+- Tracking runs on the built-in `ByteTrackCore` (NumPy + SciPy, `src/neme_anima/bytetrack.py`); `supervision` is no longer a dependency, so the old `FutureWarning` about ByteTrack and the `supervision<0.31` pin are gone. `NEME_TRACK_LEGACY_FPS=1` restores the v4 tracker frame-rate scaling for A/B comparison. Errors of background jobs are also printed in the console, not only written to `~/.neme-anima/logs/neme-anima.log`.
+- `ImportError: Unable to find a usable engine ... pyarrow` or `pyarrow requires NumPy 2.0 or newer`: dghs-imgutils needs numpy<2, and pyarrow 26+ refuses numpy 1.x, so `pyproject.toml` pins `numpy<2` and `pyarrow<26`. pyarrow is also imported first at start-up, `doctor` shows the real import error, and if parquet still cannot be used the per-video cache falls back to a pickle file instead of aborting the run.
+- Project state lives in `%USERPROFILE%\.neme-anima\` (set `NEME_STATE_DIR` to move it).
 
 ## CLI
 
-```sh
-uv run neme-anima project create ~/neme-projects/megumin --name megumin
-uv run neme-anima project add-ref ~/neme-projects/megumin /path/to/portrait.png
-uv run neme-anima project add-video ~/neme-projects/megumin /path/to/ep01.mkv
-uv run neme-anima project add-video ~/neme-projects/megumin /path/to/ep02.mkv
-uv run neme-anima project extract ~/neme-projects/megumin
+```powershell
+uv run neme-anima project create D:\neme-projects\megumin --name megumin
+uv run neme-anima project add-ref D:\neme-projects\megumin D:\refs\portrait.png
+uv run neme-anima project add-video D:\neme-projects\megumin D:\video\ep01.mkv
+uv run neme-anima project extract D:\neme-projects\megumin
+```
+
+`project create` also adds the project to the UI's project list (`%USERPROFILE%\.neme-anima\db.sqlite`, or `$NEME_STATE_DIR`).
+A project that exists on disk but is missing in the UI (made by an older version, or moved) is added with:
+
+```powershell
+uv run neme-anima project register D:\neme-projects\megumin   # then refresh the UI page
+uv run neme-anima project list                                  # what the UI sees, and whether each folder still exists
+```
+
+The project folder name is its slug, so two projects with the same folder name cannot both be listed; `create`/`register` (and the UI) refuse the second.
+
+Keep projects **outside the program folder** (replacing or re-installing the program would destroy them); `create`/`register` refuse such a folder (`NEME_ALLOW_PROJECT_IN_CODE=1` overrides). To move an existing project and fix the absolute paths saved in `project.json`:
+
+```powershell
+uv run neme-anima project move D:\old\megumin D:\neme-projects\megumin   # same drive: rename; other drive: copy, original kept
 ```
 
 Project folder layout:
 
 ```
-~/neme-projects/megumin/
+megumin\
   project.json
-  refs/
-  output/
-    kept/             ep01__s003_t012_f000847.png + .txt
-    rejected/
+  refs\
+  database\
+    project.sqlite    SQLite (WAL): index of episodes / frames / detections (derived; `project db-rebuild`)
+                      + discovered clusters (authoritative: renames/merges made in the UI live here)
+    clusters.json     journal of the clusters (names, members); `project cluster-restore` reads it back
+    quality_sheet.html  from `project quality-calibrate`
+  output\
+    kept\             ep01__s003_t012_f000847.png + .txt
+    rejected\         unmatched crops that passed the quality gate
+    review\low_quality\   unmatched crops that failed it (too small, odd aspect); never deleted
+    full_frames\ep01\     ep01__F00000848.png: the un-cropped source frame, once per frame (1-based number)
     metadata.jsonl
-    cache/<stem>/     scenes.parquet, tracklets.parquet
+    perf_runs.jsonl   one profiling record per run (NEME_PROFILE=0 disables)
+    cache\<stem>\     scenes.parquet, tracklets.parquet
 ```
+
+Discovered clusters (people matching no reference), Fase 4-6:
+
+```powershell
+uv run neme-anima project cluster D:\neme-projects\megumin                  # propose clusters (needs no references)
+#   ... then rename / merge / move tracklets in the UI: Frames > Discovered
+uv run neme-anima project cluster-sync D:\neme-projects\megumin             # recreate output\discovered from the database
+uv run neme-anima project cluster-restore D:\neme-projects\megumin          # reload clusters.json after losing the database
+uv run neme-anima project cluster-eval D:\neme-projects\megumin --labels-from-ui   # score link thresholds against YOUR curation
+uv run neme-anima project quality-calibrate D:\neme-projects\megumin        # contact sheet to pick quality.min_edge_sharpness
+```
+
+`project cluster` refuses to overwrite clusters you renamed or merged unless you pass `--discard-edits` (a backup is written first).
+
+Phase 3 helpers: `neme-anima project db-rebuild <project>` (re-index after editing in the UI),
+`neme-anima project quality-report <project>` (edge-sharpness distribution per status, to choose
+`quality.min_edge_sharpness`), and `output.full_frames` = `off` / `kept` / `selected` in the project thresholds.
 
 Re-run with new thresholds (skips detection + tracking):
 
-```sh
-uv run neme-anima project rerun ~/neme-projects/megumin --video ep01
+```powershell
+uv run neme-anima project rerun D:\neme-projects\megumin --video ep01
+```
+
+Timing / resource summary and accuracy against a hand-labelled episode (see `docs/PERFORMANCE.md`):
+
+```powershell
+uv run neme-anima project perf D:\neme-projects\megumin
+uv run neme-anima project golden D:\neme-projects\megumin --video ep01 --export golden_ep01.json
+uv run neme-anima project golden D:\neme-projects\megumin --video ep01 --labels golden_ep01.json
 ```
 
 ## Web UI
 
-After cloning the repository, or after `git pull` when updating, install/update the frontend dependencies and rebuild the static UI bundle:
-
-```sh
-cd frontend && npm install && npm run build && cd ..
-```
-
-`git pull` alone can leave you running the old UI because the built files in `src/neme_anima/server/static/` are generated locally and not committed.
-
-Then start the server:
-
-```sh
-uv run neme-anima ui
-```
-
-Binds to `127.0.0.1:<random-port>` and opens the SPA. Tabs: Sources, Frames, Training, Settings.
+`uv run neme-anima ui` (or `start.bat`) serves on `127.0.0.1:9999` and opens the browser. Tabs: Sources, Frames, Settings. The project dialog has **New project** and **Open existing** (a folder that already holds `project.json`).
 
 ### Sources
 
@@ -135,41 +170,46 @@ Add MKV/MP4 videos and reference images.
 
 ### Frames
 
-- Add or remove images from the dataset (using drag&drop).
+A category bar at the top switches the view:
+
+- **Matched**: crops routed to your reference characters (the grid below).
+- **Discovered**: people who matched no reference, grouped into clusters. Rename a cluster, tick two or more to merge them (the first ticked survives), select crops to move them to another or a new cluster, dissolve a cluster, delete junk crops. Edits are stored in the project database; if two clusters show up in the same frame the merge asks for confirmation. **Not clustered** lists crops no cluster contains.
+- **Low quality**: crops the quality gate set aside (too small, cut off, or too blurry once `quality.min_edge_sharpness` is set). Sort by sharpness, delete selected or all; the gate itself never deletes.
+- **Full frame**: every crop tile has a *Full frame* button (also in the full-size view of a matched frame) showing the whole source frame with the crop outlined. Full frames exist when `output.full_frames` is `selected` (default) or `kept`.
+
+Matched-grid features:
+
+- Add or remove images from the dataset (drag and drop).
 - Edit tags inline by clicking a pill; edit the natural-language description in the same panel.
 - Search across the dataset by tag.
 - Bulk-edit tags with regex replace, with live preview.
 - Re-crop any image.
-- Filter by character with the chips at the top of the tab. Move a frame to a different character or also-assign it to a second character.
+- Filter by character with the chips at the top. Move a frame to a different character or also-assign it to a second character.
 
 Selection: shift-click ranges, ctrl-click multi-toggle, `A` select all, `D` / `Esc` deselect. Hover a thumbnail for the tag overlay.
 
 ![Frames tab](docs/neme-anima_frames.png)
 
-### Training
-
-LoRA training with stop/resume and checkpoint retention. Targets Anima. One LoRA per character, queued sequentially.
-
-Two per-character knobs sit alongside the standard rank/alpha/lr settings:
-
-- Core-tag pruning. Compute the tags that show up in more than X% of a character's frames (default 35%) and drop them from the captions at staging time. Turns "long hair, blue eyes, school uniform, smile, ..." into just "smile, ..." for a character whose hair, eyes, and outfit are constants. The LoRA learns those from the visuals; the caption only adds noise. Off by default; opt in once you've reviewed the suggested list.
-- Repeat multiplier. Over- or under-sample a character's frames in the dataset. `0.0` is auto, computed from relative frame counts so a 50-frame character isn't drowned by a 500-frame one. A positive value pins it manually.
-
-![Training tab](docs/neme-anima_train.png)
-
-Training is run through [tdrussell/diffusion-pipe](https://github.com/tdrussell/diffusion-pipe), which has to be set up separately:
-
-```sh
-git clone https://github.com/tdrussell/diffusion-pipe ~/diffusion-pipe
-cd ~/diffusion-pipe
-uv venv --python 3.12
-uv pip install --python .venv/bin/python -r requirements.txt
-```
-
-Then in the Settings tab, point `diffusion_pipe_dir` at that clone and set the Anima DiT, Qwen VAE, and Qwen 3 0.6B text encoder paths (separate download on Huggingface).
-
 ### Settings
 
-Per-project threshold overrides (frame stride, identification distance, crop padding, etc.).
+Per-project threshold overrides (frame stride, identification distance, crop padding, etc.) and the optional LLM captioner.
 
-Project state lives in the project folder. The only server-side file is `~/.neme-anima/db.sqlite` (project registry).
+Project state lives in the project folder. The only server-side file is `%USERPROFILE%\.neme-anima\db.sqlite` (project registry).
+
+## Development
+
+```powershell
+uv sync --group dev
+uv run pytest -m "not gpu"
+cd frontend; npm test
+```
+
+
+## Decoder video
+
+Default: **opencv**. Ganti tanpa mengubah kode:
+
+- Per perintah: `neme-anima project extract <proyek> --decoder decord` (juga `rerun`, `ui`).
+- Permanen (Windows): `setx NEME_DECODER decord`, lalu buka terminal baru. Nilai: `opencv`, `decord`, `auto` (= opencv).
+- Bila decoder gagal membuka video atau membaca frame, decoder lain mengambil alih satu kali dan peralihan dicatat sebagai WARNING dengan traceback lengkap (`neme-anima.log`). `NEME_DECODER_FALLBACK=0` mematikannya.
+- `neme-anima doctor` menguji kedua decoder pada klip sintetis. Satu proyek sebaiknya satu decoder: mengganti decoder membuat cache lama `stale`.

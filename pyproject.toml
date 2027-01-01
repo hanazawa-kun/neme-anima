@@ -1,20 +1,29 @@
 [project]
 name = "neme-anima"
-version = "1.5.0"
+version = "1.4.0"
 description = "Extract anime character training crops from video using reference images, for character-LoRA training"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "typer>=0.12",
-    "numpy>=1.26,<2.2",
+    # dghs-imgutils requires numpy<2, so every other package must work with numpy 1.26.x.
+    "numpy>=1.26,<2",
+    # ByteTrackCore (bytetrack.py) uses scipy for the Hungarian assignment; dghs-imgutils also needs it.
+    "scipy>=1.11",
     "Pillow>=10.4",
-    "opencv-python>=4.10",
+    # dghs-imgutils requires opencv-contrib-python; declaring opencv-python too installed two
+    # wheels that share one cv2 module (doctor warning, Fase 5.1). One wheel only: see
+    # [tool.uv] override-dependencies below.
+    "opencv-contrib-python>=4.10",
     "scenedetect>=0.6.5",
     "decord>=0.6.0",
     "tqdm>=4.66",
     "rich>=13.7",
     "pandas>=2.2",
-    "pyarrow>=18.0",
+    # pyarrow 26+ refuses to import with numpy 1.x; 25.x is the last compatible series.
+    "pyarrow>=18.0,<26",
+    "httpx>=0.27",
+    "pydantic>=2.7",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "python-multipart>=0.0.9",
@@ -37,30 +46,49 @@ packages = ["src/neme_anima"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.7.0",
-    "httpx>=0.27",
     "pytest-asyncio>=0.23",
 ]
+# RTX 50-series (Blackwell, sm_120) needs CUDA 12.8+ kernels. onnxruntime-gpu >= 1.32
+# is built against CUDA 13 / cuDNN 9, so PyTorch is pinned to the CUDA 13 (cu130)
+# wheels too: both libraries then share one set of CUDA DLLs and no separate
+# CUDA Toolkit install is needed. Needs NVIDIA driver 580+.
 gpu = [
-    "torch>=2.4",
-    "torchvision>=0.19",
+    "torch>=2.9",
+    "torchvision>=0.24",
     "dghs-imgutils>=0.19",
     "ultralytics>=8.3",
-    "supervision>=0.24",
     "huggingface-hub>=0.26",
     "transformers>=4.45",
-    "onnxruntime-gpu>=1.19",
+    "onnxruntime-gpu>=1.32",
+]
+# Safety net: CUDA 13 + cuDNN 9 runtime DLLs as pip wheels. The installer adds this
+# group automatically if `neme-anima doctor` finds onnxruntime on the CPU.
+cuda-libs = [
+    "nvidia-cuda-runtime>=13",
+    "nvidia-cuda-nvrtc>=13",
+    "nvidia-cublas>=13",
+    "nvidia-cufft>=12",
+    "nvidia-curand>=10",
+    "nvidia-cudnn-cu13>=9",
 ]
 
 [tool.uv]
 default-groups = ["dev"]
+# Any dependency asking for another OpenCV wheel (ultralytics wants opencv-python) is
+# satisfied by opencv-contrib-python, which is a superset; the markers never match, so uv
+# does not install the extra wheels. Checked with `uv pip compile` (resolves to one wheel).
+override-dependencies = [
+    "opencv-python ; python_version < '0'",
+    "opencv-python-headless ; python_version < '0'",
+]
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu124" }
-torchvision = { index = "pytorch-cu124" }
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
 
 [[tool.uv.index]]
-name = "pytorch-cu124"
-url = "https://download.pytorch.org/whl/cu124"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.ruff]

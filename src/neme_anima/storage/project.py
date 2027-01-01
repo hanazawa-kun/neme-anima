@@ -24,9 +24,17 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+
+from neme_anima.fsutil import (
+    atomic_replace,
+    is_windows_reserved_name,
+    safe_filename,
+    safe_unlink,
+    write_text_atomic,
+)
 
 VIDEO_EXTENSIONS = frozenset({
     ".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v", ".ts", ".wmv",
@@ -38,6 +46,42 @@ VIDEO_EXTENSIONS = frozenset({
 # derivative with the original's `.txt` at staging time). There's only ever
 # one derivative per original; re-cropping overwrites it.
 CROP_SUFFIX = "_crop"
+
+
+class RefImageError(ValueError):
+    """A reference image was rejected; ``str(e)`` says exactly why."""
+
+
+# Smallest side (px) CCIP can do anything useful with.
+MIN_REF_SIDE = 32
+
+
+def validate_ref_bytes(filename: str, data: bytes) -> tuple[int, int]:
+    """Decode ``data`` fully and return ``(width, height)``.
+
+    Raises :class:`RefImageError` with a human-readable reason instead of
+    letting a corrupt / non-image / truncated file get stored and explode
+    later inside the pipeline (or, worse, show up as a blank thumbnail).
+    """
+    import io
+
+    from PIL import Image, UnidentifiedImageError
+
+    if not data:
+        raise RefImageError(f"{filename}: file is empty")
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()  # verify() misses truncated pixel data; load() does not
+            w, h = im.size
+    except UnidentifiedImageError as e:
+        raise RefImageError(f"{filename}: not a readable image (unknown format)") from e
+    except (OSError, ValueError, Image.DecompressionBombError) as e:
+        raise RefImageError(f"{filename}: corrupt or truncated image ({e})") from e
+    if min(w, h) < MIN_REF_SIDE:
+        raise RefImageError(
+            f"{filename}: image is only {w}x{h}px; need at least {MIN_REF_SIDE}px per side"
+        )
+    return w, h
 
 
 def refs_dir_contains(project_root: Path, candidate: Path) -> bool:
@@ -71,6 +115,9 @@ def _slugify_character_name(name: str) -> str:
     to ``"character"`` so callers always get a non-empty slug.
     """
     s = re.sub(r"[^a-zA-Z0-9]+", "-", (name or "")).strip("-").lower()
+    if is_windows_reserved_name(s):
+        # "con", "nul", "com1"... cannot be a directory name on Windows.
+        s = f"{s}-character"
     return s or "character"
 
 
@@ -146,172 +193,29 @@ class LLMConfig:
 
 
 @dataclass
-class TrainingConfig:
-    """Anima LoRA-training settings, persisted alongside the project.
-
-    Defaults match the official tdrussell style-LoRA recipe (see
-    docs/anima-lora-training-notes.md). Three groups: trainer paths
-    (validated to actually exist on disk before a run is allowed to start),
-    hyperparameters (faithful to the reference TOML), and captioning +
-    checkpoint retention. ``keep_last_n_checkpoints == 0`` means
-    "keep every epoch adapter" — the user-requested default; DeepSpeed
-    resume state is always trimmed to the latest regardless (see
-    ``training.prune_checkpoints``).
-    """
-
-    preset: str = "style"  # "style" | "character"
-
-    # Trainer paths — none of these are auto-downloaded.
-    diffusion_pipe_dir: str = ""
-    dit_path: str = ""        # anima-base-v1.0.safetensors
-    vae_path: str = ""        # qwen_image_vae.safetensors
-    llm_path: str = ""        # qwen_3_06b_base.safetensors
-    launcher_override: str = ""  # empty -> built-in deepspeed command
-
-    # Adapter
-    rank: int = 32
-    alpha: int = 16  # kohya-only; ignored by canonical tdrussell schema
-
-    # Optimizer / schedule
-    learning_rate: float = 2e-5
-    optimizer_betas: list[float] = field(default_factory=lambda: [0.9, 0.99])
-    weight_decay: float = 0.01
-    eps: float = 1e-8
-    warmup_steps: int = 100
-    gradient_clipping: float = 1.0
-
-    # Batching
-    micro_batch_size: int = 1
-    gradient_accumulation_steps: int = 4
-
-    # VRAM levers — usually only set by the "Fit in 8 GB" preset, hidden
-    # from the regular form. Defaults match the recipe so the 24 GB-class
-    # path stays byte-identical to its pre-preset output.
-    #
-    # ``transformer_dtype`` controls the storage dtype of the diffusion
-    # transformer ("bfloat16" = recipe default, "float8" = ~half the VRAM
-    # at a small quality cost — note: structurally broken for Anima,
-    # rejected by validate_for_run, see comment there).
-    # ``blocks_to_swap`` asks diffusion-pipe to keep N transformer blocks
-    # on CPU and stream them in/out per step — heavy on CPU↔GPU traffic
-    # but the difference between OOM and a usable run on small cards.
-    # ``optimizer_type`` is the diffusion-pipe ``[optimizer] type`` value
-    # — defaults to the recipe's "adamw_optimi"; "AdamW8bitKahan" is the
-    # 8-bit-state variant that saves ~75% of optimizer-state VRAM (used
-    # by the canonical wan_14b_min_vram example). The optimizer kwargs
-    # (lr / betas / weight_decay / eps) flow through unchanged — train.py
-    # builds the optimizer kwargs by stripping ``type`` and forwarding the
-    # rest, so a swap is purely additive.
-    # ``activation_checkpointing_mode`` chooses the recompute strategy:
-    # "default" → ``activation_checkpointing = true`` (PyTorch native
-    # checkpoint), "unsloth" → unsloth's more aggressive variant (less
-    # GPU memory at a small CPU cost).
-    transformer_dtype: str = "bfloat16"
-    blocks_to_swap: int = 0
-    optimizer_type: str = "adamw_optimi"
-    activation_checkpointing_mode: str = "default"
-
-    # Resolution / bucketing
-    resolutions: list[int] = field(default_factory=lambda: [512, 1024])
-    enable_ar_bucket: bool = True
-    min_ar: float = 0.5
-    max_ar: float = 2.0
-    num_ar_buckets: int = 9
-
-    # Duration
-    epochs: int = 40
-    eval_every_n_epochs: int = 5
-    save_every_n_epochs: int = 10
-
-    # Anima specifics — llm_adapter_lr=0 prevents style dilution per the
-    # reference recipe; we expose it but the UI warns against changing it.
-    sigmoid_scale: float = 1.3
-    llm_adapter_lr: float = 0.0
-
-    # Captioning
-    caption_mode: str = "mixed"  # "tags" | "nl" | "mixed"
-    tag_dropout_pct: int = 10
-    trigger_token: str = ""
-
-    # Retention: how many epoch (LoRA) checkpoints to keep; 0 = keep all
-    # (the user-requested default). DeepSpeed resume state (global_step dirs)
-    # is always trimmed to the latest, independent of this number.
-    keep_last_n_checkpoints: int = 0
-    # Write DeepSpeed resume state every N minutes of training (0 = only when
-    # the run finishes or is stopped), so a crash loses at most N minutes.
-    # Only the newest snapshot is kept on disk while the run goes.
-    checkpoint_every_n_minutes: int = 30
-
-    # Sample generation: preview images rendered from each qualifying epoch
-    # LoRA by ``_anima_sampler.py`` (vendored ComfyUI in diffusion-pipe's
-    # venv). Off while ``sample_prompts`` has no non-blank entry. Which
-    # epochs qualify: see ``training.sample_epoch_qualifies``.
-    sample_prompts: list[str] = field(default_factory=list)
-    sample_negative_prompt: str = ""
-    sample_every_n_epochs: int = 10
-    sample_defer_to_end: bool = False  # low-VRAM: sample after training exits
-    sample_steps: int = 30
-    sample_sampler: str = "euler_ancestral"
-    sample_scheduler: str = "simple"
-    sample_cfg: float = 4.5
-    sample_width: int = 1024
-    sample_height: int = 1024
-    sample_seed: int = 42  # fixed so epochs compare image-to-image
-
-    def __post_init__(self) -> None:
-        # Apply install-time prefill defaults for any path field the user
-        # hasn't filled in. install_and_run.sh writes a JSON file at
-        # ~/.neme-anima/training-defaults.json with paths it set up
-        # (diffusion-pipe clone, downloaded model weights). This hook lets
-        # those defaults flow into newly-created projects without having
-        # to teach the UI a separate "global settings" page. Paths that
-        # the user has explicitly filled in are never overridden.
-        defaults_path = Path.home() / ".neme-anima" / "training-defaults.json"
-        if not defaults_path.is_file():
-            return
-        try:
-            globals_ = json.loads(defaults_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return
-        for key in ("diffusion_pipe_dir", "dit_path", "vae_path", "llm_path"):
-            if not getattr(self, key, "") and globals_.get(key):
-                setattr(self, key, str(globals_[key]))
-
-
-@dataclass
 class Character:
-    """One trainable character within a project.
+    """One character within a project.
 
-    Each character carries its own references and training config. The slug
-    is the primary key within the project (used in metadata rows and as the
-    directory key for staged training datasets). The trigger token is what
-    the user puts in their LoRA prompt to invoke this character; if empty
-    the trainer falls back to the slug.
+    Each character carries its own reference images. The slug is the
+    primary key within the project (used in metadata rows and as the
+    per-character directory key). The trigger token is the word the user
+    puts in their LoRA prompt to invoke this character; it is stored only
+    as metadata for use with an external trainer.
 
     Core-tag pruning fields:
       * ``core_tags`` is a persisted list of tags that the user has
-        approved as "implied by the trigger word". When pruning is enabled,
-        the dataset-staging step strips these from each frame's caption.
+        approved as "implied by the trigger word" (review aid for the tag editor).
       * ``core_tags_freq_threshold`` is the frequency cutoff used by the
         compute-preview step. Defaults to 0.35 — anime2sd's value.
-      * ``core_tags_enabled`` gates whether pruning is applied at staging
-        time. Off by default so users opt in once they've reviewed the
-        suggested list.
-
-    Balancing:
-      * ``multiply`` is a per-character training-set repeat multiplier.
-        ``0.0`` means "auto" — the balancing pass computes a value from
-        relative frame counts. A positive value is a manual override.
+      * ``core_tags_enabled`` is a persisted user toggle for the above.
     """
     slug: str
     name: str
     refs: list[RefImage] = field(default_factory=list)
     trigger_token: str = ""
-    training: TrainingConfig = field(default_factory=TrainingConfig)
     core_tags: list[str] = field(default_factory=list)
     core_tags_freq_threshold: float = 0.35
     core_tags_enabled: bool = False
-    multiply: float = 0.0
 
 
 @dataclass
@@ -369,7 +273,7 @@ class Project:
     @classmethod
     def load(cls, root: Path) -> Project:
         root = Path(root)
-        with open(root / "project.json") as f:
+        with open(root / "project.json", encoding="utf-8") as f:
             data = json.load(f)
         llm_raw = data.get("llm") or {}
 
@@ -402,11 +306,11 @@ class Project:
         """Build the character list from a parsed project.json.
 
         Handles three shapes:
-          1. New: ``characters: [{slug, name, refs, trigger_token, training}, ...]``
-          2. Old: top-level ``refs: [...]`` and ``training: {...}`` → synthesized
+          1. New: ``characters: [{slug, name, refs, trigger_token}, ...]``
+          2. Old: top-level ``refs: [...]`` (a legacy ``training`` block is ignored) → synthesized
              into one ``"default"`` character. The project's display name is
              used as the character name, since old projects = one character.
-          3. Empty: no refs and no training → still emit one default character
+          3. Empty: no refs → still emit one default character
              so callers can rely on ``project.characters[0]`` existing.
 
         Tolerates missing keys throughout so older / partial files keep loading.
@@ -414,18 +318,11 @@ class Project:
         if "characters" in data and data["characters"]:
             chars: list[Character] = []
             for raw in data["characters"]:
-                training_raw = raw.get("training") or {}
-                training = TrainingConfig(**{
-                    f.name: training_raw[f.name]
-                    for f in fields(TrainingConfig())
-                    if f.name in training_raw
-                })
                 chars.append(Character(
                     slug=str(raw.get("slug") or DEFAULT_CHARACTER_SLUG),
                     name=str(raw.get("name") or raw.get("slug") or "Character"),
                     refs=[RefImage(**r) for r in raw.get("refs", [])],
                     trigger_token=str(raw.get("trigger_token") or ""),
-                    training=training,
                     # Core-tag fields default-tolerantly so a project saved
                     # before this change loads with sane defaults rather
                     # than crashing on the new keys.
@@ -434,21 +331,13 @@ class Project:
                         raw.get("core_tags_freq_threshold", 0.35),
                     ),
                     core_tags_enabled=bool(raw.get("core_tags_enabled", False)),
-                    multiply=float(raw.get("multiply", 0.0)),
                 ))
             return chars
         # Legacy single-character migration.
-        old_training = data.get("training") or {}
-        training = TrainingConfig(**{
-            f.name: old_training[f.name]
-            for f in fields(TrainingConfig())
-            if f.name in old_training
-        })
         return [Character(
             slug=DEFAULT_CHARACTER_SLUG,
             name=str(data.get("name") or "default"),
             refs=[RefImage(**r) for r in data.get("refs", [])],
-            training=training,
         )]
 
     @staticmethod
@@ -510,9 +399,7 @@ class Project:
             "tag_autocomplete": self.tag_autocomplete,
             "llm": asdict(self.llm),
         }
-        tmp = self.root / "project.json.tmp"
-        tmp.write_text(json.dumps(out, indent=2))
-        tmp.replace(self.root / "project.json")
+        write_text_atomic(self.root / "project.json", json.dumps(out, indent=2))
 
     # ---------------- character helpers ----------------
 
@@ -532,21 +419,6 @@ class Project:
                                          name=self.name, refs=list(value))]
         else:
             self.characters[0].refs = list(value)
-
-    @property
-    def training(self) -> TrainingConfig:
-        """Backwards-compat alias: training config of the default character."""
-        if not self.characters:
-            self.characters = [Character(slug=DEFAULT_CHARACTER_SLUG, name=self.name)]
-        return self.characters[0].training
-
-    @training.setter
-    def training(self, value: TrainingConfig) -> None:
-        if not self.characters:
-            self.characters = [Character(slug=DEFAULT_CHARACTER_SLUG,
-                                         name=self.name, training=value)]
-        else:
-            self.characters[0].training = value
 
     def character_by_slug(self, slug: str) -> Character | None:
         for c in self.characters:
@@ -616,7 +488,9 @@ class Project:
         self.save()
         return s
 
-    def add_ref(self, ref_path: Path, *, character_slug: str | None = None) -> RefImage:
+    def add_ref(
+        self, ref_path: Path, *, character_slug: str | None = None, validate: bool = False,
+    ) -> RefImage:
         """Copy an external image into the project's refs/ folder and track it
         for the given character (default character when ``character_slug`` is
         ``None``)."""
@@ -624,24 +498,40 @@ class Project:
         if not ref_path.is_file():
             raise FileNotFoundError(ref_path)
         return self._ingest_ref(ref_path.name, ref_path.read_bytes(),
-                                character_slug=character_slug)
+                                character_slug=character_slug, validate=validate)
 
     def add_ref_bytes(
         self, filename: str, data: bytes, *, character_slug: str | None = None,
+        validate: bool = False,
     ) -> RefImage:
         """Save uploaded image bytes into the project's refs/ folder and track
         it for the given character (default character when ``character_slug``
         is ``None``)."""
-        return self._ingest_ref(filename, data, character_slug=character_slug)
+        return self._ingest_ref(filename, data, character_slug=character_slug, validate=validate)
 
     def _ingest_ref(
         self, filename: str, data: bytes, *, character_slug: str | None = None,
+        validate: bool = False,
     ) -> RefImage:
+        """``validate=True`` fully decodes the bytes first and raises
+        :class:`RefImageError` with the reason. User-facing entry points (web
+        API, CLI) always pass True; the default stays False so internal callers
+        and unit tests can store placeholder bytes."""
         character = self._resolve_character(character_slug)
+        if validate:
+            validate_ref_bytes(filename, data)
         refs_dir = self.root / "refs"
         refs_dir.mkdir(parents=True, exist_ok=True)
         dest = self._unique_ref_path(filename)
-        dest.write_bytes(data)
+        # Write-then-rename so a crash/AV scan can never leave a half-written
+        # image that later shows as a broken thumbnail.
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(data)
+        try:
+            atomic_replace(tmp, dest)
+        except BaseException:
+            safe_unlink(tmp)
+            raise
         r = RefImage(
             path=str(dest.resolve()),
             added_at=datetime.now(UTC).isoformat(),
@@ -652,8 +542,9 @@ class Project:
 
     def _unique_ref_path(self, filename: str) -> Path:
         """Return a refs/ destination path that doesn't collide with an existing ref."""
-        # Sanitize: drop any path components, keep only basename.
-        name = Path(filename).name or "ref"
+        # Sanitize: drop path components, Windows-forbidden characters and
+        # reserved device names (``con.png``), keep only a safe basename.
+        name = safe_filename(filename, default="ref")
         dest = self.root / "refs" / name
         if not dest.exists():
             return dest
@@ -705,7 +596,7 @@ class Project:
         for d in {Path(p) for p in deleted_paths}:
             try:
                 if d.is_file() and refs_dir_contains(self.root, d):
-                    d.unlink()
+                    safe_unlink(d)
             except OSError:
                 pass
 
@@ -777,23 +668,24 @@ class Project:
         return self.root / "output" / "rejected"
 
     @property
+    def review_dir(self) -> Path:
+        return self.root / "output" / "review"
+
+    @property
+    def low_quality_dir(self) -> Path:
+        return self.review_dir / "low_quality"
+
+    @property
+    def full_frames_dir(self) -> Path:
+        return self.root / "output" / "full_frames"
+
+    @property
+    def db_path(self) -> Path:
+        return self.root / "database" / "project.sqlite"
+
+    @property
     def metadata_path(self) -> Path:
         return self.root / "output" / "metadata.jsonl"
 
     def cache_dir_for(self, video_stem: str) -> Path:
         return self.root / "output" / "cache" / video_stem
-
-    # ---------------- training ----------------
-
-    @property
-    def training_dir(self) -> Path:
-        return self.root / "training"
-
-    @property
-    def training_runs_dir(self) -> Path:
-        return self.training_dir / "runs"
-
-    @property
-    def training_state_path(self) -> Path:
-        """Where the live runner persists its state across server restarts."""
-        return self.training_dir / "state.json"

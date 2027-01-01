@@ -33,12 +33,17 @@ from pathlib import Path
 from typing import Literal
 
 from neme_anima.config import DetectConfig, SceneConfig, Thresholds, TrackConfig
+from neme_anima.fsutil import write_text_atomic
+from neme_anima.storage.features import feature_paths
 from neme_anima.storage.project import Project
+from neme_anima.video import requested_decoder
 
 # Bumped whenever the meta schema changes incompatibly. Old metas without
 # this field (or with a different number) read as "stale" so the user is
 # guided into a fresh extract that re-stamps the file.
-_META_VERSION = 1
+# v2 (Fase 2): tracker is now bytetrack.ByteTrackCore with frame_rate = fps / stride, so
+# tracklets cached by v4 (supervision, frame_rate = round(fps)) are no longer comparable.
+_META_VERSION = 3
 
 CacheState = Literal["none", "current", "stale"]
 
@@ -64,10 +69,11 @@ class ExtractionCacheMeta:
     track: dict
     segments: list[dict]
     stamped_at: str  # ISO-8601 UTC
+    decoder: str = "unknown"
 
     @classmethod
     def from_thresholds(
-        cls, t: Thresholds, *, segments: list[dict] | None = None,
+        cls, t: Thresholds, *, segments: list[dict] | None = None, decoder: str = "unknown",
     ) -> ExtractionCacheMeta:
         # Store as plain dicts (not the normalized tuple form) so the on-disk
         # JSON shape matches the ``list[dict]`` field type and round-trips
@@ -85,10 +91,12 @@ class ExtractionCacheMeta:
                 for start, end in normalized
             ],
             stamped_at=datetime.now(UTC).isoformat(),
+            decoder=decoder,
         )
 
     def matches(
         self, t: Thresholds, *, segments: list[dict] | None = None,
+        decoder: str | None = None,
     ) -> bool:
         """True iff every scan-affecting threshold (and the segment list)
         matches what's in ``t`` / ``segments``.
@@ -100,6 +108,8 @@ class ExtractionCacheMeta:
         that's fine; they couldn't have affected the current run.
         """
         if self.version != _META_VERSION:
+            return False
+        if decoder is not None and self.decoder != decoder:
             return False
         if _normalize_segments(segments or []) != _normalize_segments(self.segments):
             return False
@@ -157,7 +167,9 @@ def _meta_path_for(project: Project, video_stem: str) -> Path:
     return project.cache_dir_for(video_stem) / "extraction_meta.json"
 
 
-def stamp_meta(project: Project, video_stem: str, thresholds: Thresholds) -> Path:
+def stamp_meta(
+    project: Project, video_stem: str, thresholds: Thresholds, decoder: str = "unknown",
+) -> Path:
     """Write the freshness snapshot for ``video_stem``.
 
     Creates the cache dir if needed (it should already exist after
@@ -169,11 +181,9 @@ def stamp_meta(project: Project, video_stem: str, thresholds: Thresholds) -> Pat
     cache_dir = project.cache_dir_for(video_stem)
     cache_dir.mkdir(parents=True, exist_ok=True)
     segments = _segments_for_stem(project, video_stem)
-    meta = ExtractionCacheMeta.from_thresholds(thresholds, segments=segments)
+    meta = ExtractionCacheMeta.from_thresholds(thresholds, segments=segments, decoder=decoder)
     target = _meta_path_for(project, video_stem)
-    tmp = target.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(asdict(meta), indent=2), encoding="utf-8")
-    tmp.replace(target)
+    write_text_atomic(target, json.dumps(asdict(meta), indent=2))
     return target
 
 
@@ -212,7 +222,14 @@ def _read_meta(project: Project, video_stem: str) -> ExtractionCacheMeta | None:
         track=dict(raw.get("track") or {}),
         segments=list(raw.get("segments") or []),
         stamped_at=str(raw.get("stamped_at") or ""),
+        decoder=str(raw.get("decoder") or "unknown"),
     )
+
+
+def detect_decoder_of(project: Project, video_stem: str) -> str | None:
+    """Decoder label stamped by the detect stage for this episode (``None`` = no readable meta)."""
+    meta = _read_meta(project, video_stem)
+    return meta.decoder if meta is not None else None
 
 
 def cache_state(
@@ -242,9 +259,39 @@ def cache_state(
     if meta is None:
         return "stale"
     current_segments = _segments_for_stem(project, video_stem)
-    if meta.matches(current_thresholds, segments=current_segments):
+    if meta.matches(
+        current_thresholds, segments=current_segments, decoder=requested_decoder(),
+    ):
         return "current"
     return "stale"
+
+
+def stale_reasons(
+    *, project: Project, video_stem: str, current_thresholds: Thresholds,
+) -> list[str]:
+    """Why :func:`cache_state` says ``stale`` (empty list when it does not). The UI shows these
+    so "stale" is never an unexplained warning (Fase 4.1: a mixed-decoder label read as stale
+    with no hint of the cause)."""
+    if not (project.cache_dir_for(video_stem) / "tracklets.parquet").is_file():
+        return []
+    meta = _read_meta(project, video_stem)
+    if meta is None:
+        return ["no extraction_meta.json: the cache comes from an older version"]
+    out: list[str] = []
+    if meta.version != _META_VERSION:
+        out.append(f"cache format v{meta.version}, this version writes v{_META_VERSION}")
+    want = requested_decoder()
+    if meta.decoder != want:
+        mixed = " (the decoder switched during that run)" if "+" in meta.decoder else ""
+        out.append(f"decoder: cache was made with '{meta.decoder}'{mixed}, now '{want}'")
+    if _normalize_segments(_segments_for_stem(project, video_stem)) != _normalize_segments(
+            meta.segments):
+        out.append("time segments changed")
+    for name, cls in (("scene", SceneConfig), ("detect", DetectConfig), ("track", TrackConfig)):
+        if not _section_matches(getattr(meta, name), asdict(getattr(current_thresholds, name)),
+                                cls):
+            out.append(f"{name} settings changed")
+    return out
 
 
 def cache_state_for_source(
@@ -262,6 +309,45 @@ def cache_state_for_source(
     )
 
 
+def mark_run_started(project: Project, video_stem: str) -> None:
+    """Call right before a run destroys old output. The marker survives a hard crash."""
+    cache_dir = project.cache_dir_for(video_stem)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "run_complete.json").unlink(missing_ok=True)
+    write_text_atomic(cache_dir / "run_incomplete.json",
+                      json.dumps({"started_at": datetime.now(UTC).isoformat()}))
+
+
+def mark_run_complete(project: Project, video_stem: str) -> None:
+    cache_dir = project.cache_dir_for(video_stem)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(cache_dir / "run_complete.json",
+                      json.dumps({"finished_at": datetime.now(UTC).isoformat()}))
+    (cache_dir / "run_incomplete.json").unlink(missing_ok=True)
+
+
+def is_complete(project: Project, video_stem: str) -> bool:
+    """Did the last run on this episode reach its end?
+
+    Episodes made before the markers existed count as complete when their CCIP
+    feature file exists (it is written after identify finishes).
+    """
+    cache_dir = project.cache_dir_for(video_stem)
+    if (cache_dir / "run_incomplete.json").is_file():
+        return False
+    if (cache_dir / "run_complete.json").is_file():
+        return True
+    return (cache_dir / "tracklets.parquet").is_file() and all(
+        f.is_file() for f in feature_paths(project, video_stem))
+
+
+def is_interrupted(project: Project, video_stem: str) -> bool:
+    cache_dir = project.cache_dir_for(video_stem)
+    started = ((cache_dir / "run_incomplete.json").is_file()
+               or (cache_dir / "tracklets.parquet").is_file())
+    return started and not is_complete(project, video_stem)
+
+
 # Public for tests that want to inspect the snapshot without re-reading
 # the file.
 __all__ = [
@@ -269,5 +355,6 @@ __all__ = [
     "ExtractionCacheMeta",
     "cache_state",
     "cache_state_for_source",
+    "stale_reasons",
     "stamp_meta",
 ]

@@ -20,6 +20,8 @@ export interface Source {
   /** True when the project has at least one kept frame on disk for this
    *  video stem — survives server restarts. */
   extracted: boolean;
+  /** The last run on this video never reached its end (crash, cancel, error). */
+  interrupted?: boolean;
   /** Detection-cache freshness for this source's video. Drives the smart
    *  Extract / Re-process button states.
    *   - "none": no cache yet — Extract is the only path forward.
@@ -31,6 +33,8 @@ export interface Source {
    *     differs — Re-process would silently use stale detections, so the
    *     UI flags Extract with a warning. */
   extraction_cache: "none" | "current" | "stale";
+  /** Why the cache reads "stale" (empty otherwise): decoder, thresholds, segments, old format. */
+  extraction_cache_reason: string;
   /** Per-source time-range restrictions. Empty list = process the whole
    *  video. Editing the list flips ``extraction_cache`` to ``"stale"``
    *  on the next project load. */
@@ -57,7 +61,6 @@ export interface CharacterView {
   core_tags: string[];
   core_tags_freq_threshold: number;
   core_tags_enabled: boolean;
-  multiply: number;
 }
 
 export interface LLMConfig {
@@ -91,6 +94,9 @@ export interface ProjectView {
   auto_delete_rejected: boolean;
   tag_autocomplete: boolean;
   rejected_count: number;
+  /** The project folder lies inside the program's own folder: replacing the program can
+   *  destroy it. The UI shows a warning with the `project move` command. */
+  inside_code_folder: boolean;
   llm: LLMConfig;
 }
 
@@ -184,200 +190,8 @@ export interface JobStages {
 }
 
 export interface ServerEvent {
-  type: EventType | "training.status" | "training.log" | "training.sample";
+  type: EventType;
   payload: Record<string, unknown>;
-}
-
-// ---- training ----
-
-export interface TrainingConfig {
-  preset: "style" | "character" | string;
-  diffusion_pipe_dir: string;
-  dit_path: string;
-  vae_path: string;
-  llm_path: string;
-  launcher_override: string;
-
-  rank: number;
-  alpha: number;
-
-  learning_rate: number;
-  optimizer_betas: number[];
-  weight_decay: number;
-  eps: number;
-  warmup_steps: number;
-  gradient_clipping: number;
-
-  micro_batch_size: number;
-  gradient_accumulation_steps: number;
-
-  transformer_dtype: "bfloat16" | "float8" | string;
-  blocks_to_swap: number;
-  optimizer_type: "adamw_optimi" | "AdamW8bitKahan" | string;
-  activation_checkpointing_mode: "default" | "unsloth" | string;
-
-  resolutions: number[];
-  enable_ar_bucket: boolean;
-  min_ar: number;
-  max_ar: number;
-  num_ar_buckets: number;
-
-  epochs: number;
-  eval_every_n_epochs: number;
-  save_every_n_epochs: number;
-
-  sigmoid_scale: number;
-  llm_adapter_lr: number;
-
-  caption_mode: "tags" | "nl" | "mixed" | string;
-  tag_dropout_pct: number;
-  trigger_token: string;
-
-  keep_last_n_checkpoints: number;
-  checkpoint_every_n_minutes: number;
-
-  sample_prompts: string[];
-  sample_negative_prompt: string;
-  sample_every_n_epochs: number;
-  sample_defer_to_end: boolean;
-  sample_steps: number;
-  sample_sampler: string;
-  sample_scheduler: string;
-  sample_cfg: number;
-  sample_width: number;
-  sample_height: number;
-  sample_seed: number;
-}
-
-export interface TrainingPathCheck {
-  path: string;
-  exists: boolean;
-  is_file: boolean;
-  is_dir: boolean;
-  error: string | null;
-}
-
-export interface TrainingConfigResponse {
-  config: TrainingConfig;
-  path_checks: {
-    diffusion_pipe_dir: TrainingPathCheck;
-    dit_path: TrainingPathCheck;
-    vae_path: TrainingPathCheck;
-    llm_path: TrainingPathCheck;
-  };
-  problems: string[];
-  sample_options: { samplers: string[]; schedulers: string[] };
-}
-
-export interface TrainingRunState {
-  project_slug: string;
-  run_dir: string;
-  run_name: string;
-  status:
-    | "starting" | "running" | "stopping" | "stopped" | "finished" | "failed" | "sampling";
-  started_at: string;
-  finished_at: string | null;
-  pid: number | null;
-  exit_code: number | null;
-  error: string | null;
-  epoch: number | null;
-  step: number | null;
-  loss: number | null;
-  last_log_line: string;
-  resumed_from: string | null;
-  stop_requested: boolean;
-  total_epochs: number | null;
-  /** Sampler progress while a sample job is queued/running. */
-  sampling: { epoch: number | null; pending: number } | null;
-}
-
-export interface TrainingLogLine {
-  t: number;
-  stream: "stdout" | "stderr" | "disk" | string;
-  line: string;
-}
-
-export interface TrainingStatus {
-  slug: string;
-  running: boolean;
-  global_active_slug: string | null;
-  state: TrainingRunState | null;
-  log_lines: TrainingLogLine[];
-}
-
-export interface TrainingCheckpoint {
-  name: string;
-  path: string;
-  epoch: number | null;
-  step: number | null;
-  size_bytes: number;
-  modified_at: string;
-  /** Path of the parent directory relative to the run dir, "" if direct. */
-  subdir: string;
-}
-
-export interface TrainingRun {
-  name: string;
-  path: string;
-  /** Count of epoch-style LoRA outputs (excludes DeepSpeed plumbing). */
-  checkpoints: number;
-  latest_checkpoint: string | null;
-  /** Highest epoch saved in this run, if any. */
-  latest_epoch: number | null;
-  /** Diffusion-pipe sub-run-dir name we can resume from, if any. */
-  resumable_subdir: string | null;
-  total_size_bytes: number;
-  modified_at: string;
-}
-
-export interface TrainingDatasetSample {
-  filename: string;
-  tags: string;
-  nl: string;
-  rendered: string;
-}
-
-export interface TrainingDatasetPreview {
-  total_images: number;
-  with_tags: number;
-  with_descriptions: number;
-  samples: TrainingDatasetSample[];
-  kept_dir: string;
-}
-
-export interface TrainingLogResponse {
-  source: "live" | "disk" | "none";
-  run_name?: string;
-  lines: TrainingLogLine[];
-}
-
-export interface TrainingTomlPreview {
-  dataset_toml: string;
-  run_toml: string;
-  launcher_argv: string[];
-}
-
-export interface TrainingSampleImage {
-  file: string;
-  prompt: string;
-  url: string;
-  mtime: number;
-}
-
-export interface TrainingSampleEpoch {
-  epoch: number;
-  /** On-disk folder, e.g. "epoch0010". */
-  dir: string;
-  prompts: string[];
-  negative_prompt: string;
-  settings: Record<string, unknown>;
-  images: TrainingSampleImage[];
-  error: string | null;
-}
-
-export interface TrainingSamplesResponse {
-  run_name: string;
-  epochs: TrainingSampleEpoch[];
 }
 
 export type ConvertMode = "remux" | "h264";
@@ -447,3 +261,90 @@ export interface TagReview {
   /** The filename the review actually targeted (the crop, when one exists). */
   effective_filename: string;
 }
+
+// ---- Fase 6: categories, full frame, clusters ----
+
+/** Crop categories of the Frames tab. `unmatched` crops are shown as discovered clusters;
+ *  `duplicate` crops are only counted. */
+export type DetectionStatus = "matched" | "unmatched" | "low_quality" | "duplicate";
+export type FramesCategory = "matched" | "discovered" | "low_quality";
+
+export interface Detection {
+  filename: string;
+  video_stem: string;
+  scene_idx: number;
+  tracklet_id: number;
+  status: DetectionStatus;
+  character_slug: string;
+  ccip_distance: number;
+  edge_sharpness: number;
+  quality: string;
+  score: number;
+  bbox: [number, number, number, number];
+  frame_no: number;
+  frame_idx: number;
+  timestamp_seconds: number;
+  has_full_frame: boolean;
+  cluster_id: string | null;
+}
+
+export interface DetectionPage { total: number; items: Detection[] }
+
+export interface DetectionDetail extends Detection {
+  full_frame: { available: boolean; size: [number, number] | null };
+  siblings: {
+    filename: string;
+    bbox: [number, number, number, number];
+    status: DetectionStatus;
+    character_slug: string;
+  }[];
+}
+
+export interface DetectionsSummary {
+  counts: Record<DetectionStatus, number>;
+  matched_by_character: Record<string, number>;
+  low_quality_reasons: Record<string, number>;
+  clusters: number;
+  clustered_tracklets: number;
+  edited_clusters: number;
+  unclustered: number;
+  frames: number;
+  full_frames: number;
+}
+
+export interface ClusterInfo {
+  id: string;
+  name: string;
+  origin: "auto" | "user";
+  edited: boolean;
+  members: number;
+  episodes: number;
+  /** Filename of the crop shown as the cluster's cover (null when it has none left). */
+  cover: string | null;
+}
+
+export interface ClusterList {
+  items: ClusterInfo[];
+  unclustered: number;
+  problems: string[];
+  undo?: { label: string; at: string; steps: number } | null;
+}
+
+export interface ClusterMember {
+  filename: string;
+  video_stem: string;
+  scene_idx: number;
+  tracklet_id: number;
+  status: DetectionStatus;
+  character_slug: string;
+  edge_sharpness: number;
+  quality: string;
+  frame_no: number;
+  timestamp_seconds: number;
+  has_full_frame: boolean;
+}
+
+export interface ClusterPage { total: number; items: ClusterMember[] }
+export interface ClusterDetail extends ClusterInfo { page: ClusterPage }
+
+export interface TrackletRef { video_stem: string; scene_idx: number; tracklet_id: number }

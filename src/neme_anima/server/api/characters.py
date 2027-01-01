@@ -1,6 +1,6 @@
 """REST routes for /api/projects/{slug}/characters.
 
-Adds the multi-character CRUD surface; the existing refs/sources/training
+Adds the multi-character CRUD surface; the existing refs/sources
 endpoints remain mono-character (default character) for backwards
 compatibility while the UI is still single-character. New character-aware
 clients can pass ``?character_slug=`` to those endpoints — see
@@ -15,7 +15,6 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from neme_anima.balancing import compute_character_balancing
 from neme_anima.core_tags import DEFAULT_BLACKLIST, compute_core_tags
 from neme_anima.server.api import deps
 from neme_anima.storage.project import Character, Project
@@ -34,7 +33,6 @@ class PatchCharacterBody(BaseModel):
     core_tags: list[str] | None = None
     core_tags_freq_threshold: float | None = None
     core_tags_enabled: bool | None = None
-    multiply: float | None = None
 
 
 class CoreTagsComputeBody(BaseModel):
@@ -57,13 +55,12 @@ def _character_view(project: Project, character_slug: str) -> dict:
         "trigger_token": c.trigger_token,
         "refs": [asdict(r) for r in c.refs],
         "ref_count": len(c.refs),
-        # Surface the core-tag + balancing config so the UI can render the
+        # Surface the core-tag config so the UI can render the
         # Settings tab forms without a separate fetch — same trade-off as
         # the top-level project view exposing characters.
         "core_tags": list(c.core_tags),
         "core_tags_freq_threshold": c.core_tags_freq_threshold,
         "core_tags_enabled": c.core_tags_enabled,
-        "multiply": c.multiply,
     }
 
 
@@ -109,10 +106,6 @@ async def update_character(
         c.core_tags_freq_threshold = threshold
     if body.core_tags_enabled is not None:
         c.core_tags_enabled = bool(body.core_tags_enabled)
-    if body.multiply is not None:
-        # 0.0 is the "auto" sentinel; negatives don't make sense and would
-        # invert the trainer's exposure math.
-        c.multiply = max(0.0, float(body.multiply))
     project.save()
     return _character_view(project, c.slug)
 
@@ -150,33 +143,6 @@ async def compute_character_core_tags(
         # Tag table is sorted desc by frequency; UI renders it as-is.
         "tags": [{"tag": t, "freq": f} for t, f in report.tags],
         "blacklisted": list(report.blacklisted),
-    }
-
-
-@router.get("/{slug}/balancing/preview")
-async def balancing_preview(project: Project = Depends(deps.get_project)) -> dict:  # noqa: B008
-    """Return the per-character balancing table for the UI's preview view.
-
-    The Training tab renders this so the user can sanity-check the
-    multipliers before kicking off a multi-character run. The format
-    mirrors :class:`~neme_anima.balancing.CharacterBalanceRow` plus the
-    project totals so the UI can render percentages.
-    """
-    rows = compute_character_balancing(project=project)
-    total_frames = sum(r.frame_count for r in rows)
-    return {
-        "total_frames": total_frames,
-        "rows": [
-            {
-                "character_slug": r.character_slug,
-                "name": r.name,
-                "frame_count": r.frame_count,
-                "auto_multiply": r.auto_multiply,
-                "manual_multiply": r.manual_multiply,
-                "effective_multiply": r.effective_multiply,
-            }
-            for r in rows
-        ],
     }
 
 

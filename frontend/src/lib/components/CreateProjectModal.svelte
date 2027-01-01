@@ -1,6 +1,7 @@
 <script lang="ts">
   import { projectsStore } from "$lib/stores/projects.svelte";
   import { focusTrap } from "$lib/actions/focusTrap";
+  import { apiMessage } from "$lib/api";
 
   type Props = { onclose: () => void };
   const { onclose }: Props = $props();
@@ -10,24 +11,29 @@
   let creating = $state(false);
   let error = $state<string | null>(null);
   let folderTouched = $state(false);
+  /** "new" creates a project; "open" adds a folder that already holds a project.json. */
+  let mode = $state<"new" | "open">("new");
 
   $effect(() => {
     // Default the folder to ~/neme-projects/<slug> until the user types one.
-    if (name && !folderTouched) {
+    if (mode === "new" && name && !folderTouched) {
       const slug = name.toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9-]/g, "");
       folder = `~/neme-projects/${slug}`;
     }
   });
 
+  const ready = $derived(mode === "open" ? !!folder : !!name && !!folder);
+
   async function create() {
-    if (!name || !folder) return;
+    if (!ready) return;
     creating = true;
     error = null;
     try {
-      await projectsStore.create(name, folder);
+      if (mode === "open") await projectsStore.register(folder);
+      else await projectsStore.create(name, folder);
       onclose();
     } catch (e) {
-      error = String(e);
+      error = apiMessage(e);
     } finally {
       creating = false;
     }
@@ -46,8 +52,17 @@
     role="document"
     use:focusTrap={{ onEscape: onclose }}
   >
-    <h2 class="text-lg font-semibold mb-4">New project</h2>
+    <div class="flex items-center gap-2 mb-4" role="tablist">
+      <button type="button" role="tab" aria-selected={mode === "new"}
+        onclick={() => { mode = "new"; error = null; }}
+        class="text-lg font-semibold {mode === 'new' ? 'text-slate-100' : 'text-slate-500 hover:text-slate-300'}">New project</button>
+      <span class="text-slate-600">/</span>
+      <button type="button" role="tab" aria-selected={mode === "open"}
+        onclick={() => { mode = "open"; error = null; folder = ""; folderTouched = true; }}
+        class="text-lg font-semibold {mode === 'open' ? 'text-slate-100' : 'text-slate-500 hover:text-slate-300'}">Open existing</button>
+    </div>
     <div class="space-y-3">
+      {#if mode === "new"}
       <label class="block">
         <span class="text-[10px] uppercase text-slate-500 tracking-wide">Name</span>
         <input
@@ -57,6 +72,12 @@
           placeholder="megumin"
         />
       </label>
+      {:else}
+        <p class="text-xs text-slate-400">
+          Enter the folder that contains <code>project.json</code> (a project made with the command
+          line, or one you moved).
+        </p>
+      {/if}
       <label class="block">
         <span class="text-[10px] uppercase text-slate-500 tracking-wide">Folder</span>
         <input
@@ -73,9 +94,9 @@
       <button
         type="button"
         onclick={create}
-        disabled={!name || !folder || creating}
+        disabled={!ready || creating}
         class="px-4 py-2 text-xs rounded gradient-accent text-white btn-disabled"
-      >{creating ? "Creating…" : "Create"}</button>
+      >{creating ? (mode === "open" ? "Opening…" : "Creating…") : mode === "open" ? "Open" : "Create"}</button>
     </div>
   </div>
 </div>

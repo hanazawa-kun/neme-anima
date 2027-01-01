@@ -102,7 +102,7 @@ async def test_source_view_reports_current_after_stamp(
     cache_dir = project.cache_dir_for("ep01")
     cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_dir / "tracklets.parquet").write_bytes(b"stub")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
 
     await client.post(
         "/api/projects/register", json={"folder": str(tmp_path / "p")},
@@ -131,7 +131,7 @@ async def test_source_view_reports_stale_after_threshold_drift(
     # Stamp with the dataclass defaults, then bump frame_stride in the
     # project's overrides — the next view fetch resolves thresholds with
     # the new stride and sees the snapshot diverge.
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     project.thresholds_overrides = {"detect": {"frame_stride": 8}}
     project.save()
 

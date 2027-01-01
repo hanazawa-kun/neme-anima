@@ -323,3 +323,38 @@ def test_create_project_helper(tmp_path: Path):
     assert p.metadata_path.parent.exists()
     # created_at is timezone-aware; the contract used by load() depends on it.
     assert p.created_at.tzinfo is not None
+
+
+def test_find_duplicate_groups_matches_bruteforce_and_is_fast():
+    import time
+
+    import numpy as np
+
+    from neme_anima.dedup import find_duplicate_groups
+
+    rng = np.random.default_rng(0)
+    n = 3000
+    d = rng.random((n, n))
+    d = np.minimum(d, d.T)
+    np.fill_diagonal(d, 0)
+    d[d > 0.0007] = 1.0  # sparse true duplicates
+    frames = sorted(rng.integers(0, 20000, n).tolist())
+
+    t0 = time.perf_counter()
+    groups = find_duplicate_groups(d, 0.001, frame_indices=frames, lookback_frames=1000)
+    assert time.perf_counter() - t0 < 5.0
+
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if d[i, j] < 0.001 and abs(frames[i] - frames[j]) <= 1000:
+                parent[find(i)] = find(j)
+    expected = {frozenset(i for i in range(n) if find(i) == r) for r in {find(i) for i in range(n)}}
+    assert {frozenset(g) for g in groups} == expected

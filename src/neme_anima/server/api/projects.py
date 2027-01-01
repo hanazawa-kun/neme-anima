@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-import shutil
 from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
+from neme_anima import fsutil
 from neme_anima.config import Thresholds
-from neme_anima.extraction_cache import cache_state_for_source
+from neme_anima.extraction_cache import (
+    cache_state_for_source,
+    is_interrupted,
+    stale_reasons,
+)
+from neme_anima.fsutil import safe_unlink
 from neme_anima.server.api import deps
+from neme_anima.server.paths import normalize_input_path
 from neme_anima.storage.project import Project
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -83,6 +89,12 @@ def _project_view(project: Project) -> dict:
         d["extraction_cache"] = cache_state_for_source(
             project, i, current_thresholds,
         )
+        d["extraction_cache_reason"] = (
+            "; ".join(stale_reasons(
+                project=project, video_stem=project.video_stem(i),
+                current_thresholds=current_thresholds))
+            if d["extraction_cache"] == "stale" else "")
+        d["interrupted"] = is_interrupted(project, project.video_stem(i))
         sources.append(d)
     return {
         "slug": project.slug,
@@ -105,7 +117,6 @@ def _project_view(project: Project) -> dict:
                 "core_tags": list(c.core_tags),
                 "core_tags_freq_threshold": c.core_tags_freq_threshold,
                 "core_tags_enabled": c.core_tags_enabled,
-                "multiply": c.multiply,
             }
             for c in project.characters
         ],
@@ -115,6 +126,7 @@ def _project_view(project: Project) -> dict:
         "auto_delete_rejected": project.auto_delete_rejected,
         "tag_autocomplete": project.tag_autocomplete,
         "rejected_count": _count_rejected(project),
+        "inside_code_folder": fsutil.inside_code_tree(project.root),
         "llm": asdict(project.llm),
     }
 
@@ -151,6 +163,17 @@ def _count_rejected(project: Project) -> int:
         return 0
 
 
+def _refuse_slug_clash(request: Request, slug: str, folder: Path) -> None:
+    """The slug is the folder name and the registry upserts by slug, so a second project with
+    the same name would silently repoint the first one's UI entry (the CLI already guards)."""
+    entry = request.app.state.registry.conflicting_entry(slug, folder)
+    if entry is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"the project list already has a different project with slug '{slug}' "
+                    f"({entry.folder}). The slug is the folder name: use another folder name"))
+
+
 @router.get("")
 async def list_projects(request: Request) -> list[dict]:
     rows = request.app.state.registry.list()
@@ -178,7 +201,14 @@ async def list_projects(request: Request) -> list[dict]:
 
 @router.post("", status_code=201)
 async def create_project(request: Request, body: CreateProjectBody) -> dict:
-    target = Path(body.folder).expanduser()
+    try:
+        # Accepts "C:\\path", C:/path, UNC shares, quoted paste and file:// URIs.
+        target = normalize_input_path(body.folder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if fsutil.inside_code_tree(target):
+        raise HTTPException(status_code=400, detail=fsutil.IN_CODE_TREE_HELP)
+    _refuse_slug_clash(request, target.name, target)
     try:
         project = Project.create(target, name=body.name)
     except FileExistsError as e:
@@ -189,11 +219,16 @@ async def create_project(request: Request, body: CreateProjectBody) -> dict:
 
 @router.post("/register")
 async def register_existing(request: Request, body: RegisterBody) -> dict:
-    folder = Path(body.folder).expanduser()
+    try:
+        folder = normalize_input_path(body.folder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     try:
         project = Project.load(folder)
     except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404, detail=f"no project.json in {folder}: not a project folder") from e
+    _refuse_slug_clash(request, project.slug, project.root)
     request.app.state.registry.register(project)
     return _project_view(project)
 
@@ -250,21 +285,34 @@ async def delete_project(
         raise HTTPException(status_code=404, detail=f"unknown project: {slug}")
     request.app.state.registry.unregister(slug)
     if body.delete_files:
-        shutil.rmtree(entry.folder, ignore_errors=True)
+        fsutil.rmtree(entry.folder, ignore_errors=True)
     return Response(status_code=204)
 
 
 @router.delete("/{slug}/output/rejected")
 async def delete_rejected_frames(project: Project = Depends(deps.get_project)) -> dict:  # noqa: B008
-    """Delete every file in the project's rejected/ folder. Idempotent."""
+    """Delete every file in the project's rejected/ folder. Idempotent.
+
+    ``review/low_quality`` is deliberately not touched here: those crops are the quality
+    gate's "look at me" pile and have their own delete (``DELETE .../detections/low-quality``).
+    The index and the clusters (whose members live in rejected/) follow the deletion.
+    """
     rejected = project.rejected_dir
     deleted = 0
+    names: list[str] = []
     if rejected.exists():
         for entry in list(rejected.iterdir()):
             if entry.is_file():
                 try:
-                    entry.unlink()
+                    safe_unlink(entry)
                     deleted += 1
+                    if entry.suffix.lower() == ".png":
+                        names.append(entry.stem)
                 except OSError:
                     pass
+    if names:
+        from neme_anima.storage import cluster_store, db
+
+        if db.safe_sync(project, names):
+            cluster_store.finish(project)
     return {"deleted": deleted}

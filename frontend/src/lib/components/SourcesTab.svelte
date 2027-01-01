@@ -1,5 +1,6 @@
 <script lang="ts">
   import * as api from "$lib/api";
+  import { jobsStore } from "$lib/stores/jobs.svelte";
   import { projectsStore } from "$lib/stores/projects.svelte";
   import { toasts } from "$lib/stores/toasts.svelte";
   import { viewStore } from "$lib/stores/view.svelte";
@@ -16,6 +17,33 @@
   // selection survives navigating away and back to this tab.
   let activeCharacter = $derived(projectsStore.activeCharacter);
   let activeRefs = $derived(activeCharacter?.refs ?? []);
+
+  let queueing = $state(false);
+
+  async function processAll(mode: api.ProcessAllMode) {
+    const slug = projectsStore.active?.slug;
+    if (!slug || queueing) return;
+    queueing = true;
+    try {
+      const plan = await api.processAllSources(slug, mode, true);
+      if (plan.selected.length === 0) {
+        toasts.info("Nothing to queue: every video is done, queued, missing, or not extracted yet.");
+        return;
+      }
+      const lines = [`Queue ${plan.selected.length} video(s)? ${plan.skipped.length} skipped.`];
+      if (plan.kept_to_wipe) lines.push(`${plan.kept_to_wipe} kept frame(s) will be DELETED and rebuilt.`);
+      if (plan.no_refs) lines.push(`${plan.no_refs} video(s) have no active reference: everyone is unmatched.`);
+      if (plan.no_refs && plan.auto_delete_rejected) lines.push("WARNING: 'auto delete rejected' is ON, unmatched crops will be DELETED.");
+      if (plan.pause_before_tag) lines.push("'Pause before tag' is ON: the batch stops at each video until you resume.");
+      if (!confirm(lines.join("\n"))) return;
+      const res = await api.processAllSources(slug, mode, false);
+      for (const j of res.jobs) jobsStore.seedPending({ ...j, project: slug });
+    } catch (e) {
+      toasts.error(api.apiMessage(e));
+    } finally {
+      queueing = false;
+    }
+  }
 
   async function pickVideoFolder() {
     const slug = projectsStore.active?.slug;
@@ -64,8 +92,12 @@
       const target =
         viewStore.activeCharacterSlug ||
         projectsStore.active?.characters[0]?.slug;
-      await api.uploadRefs(slug, images, target);
+      const res = await api.uploadRefs(slug, images, target);
+      // Never drop a file silently: say which ones were refused and why.
+      for (const e of res.errors ?? []) toasts.error(`Reference refused — ${e.reason}`);
       await projectsStore.load(slug);
+    } catch (e) {
+      toasts.error(`Reference upload failed: ${e}`);
     } finally {
       uploading = false;
     }
@@ -88,7 +120,7 @@
   async function removeRef(path: string) {
     const slug = projectsStore.active?.slug;
     if (!slug) return;
-    const name = path.split("/").pop() ?? path;
+    const name = api.basename(path);
     if (!confirm(`Remove reference image “${name}” from this project? The file will be deleted.`)) return;
     await api.removeRef(slug, path);
     await projectsStore.load(slug);
@@ -101,7 +133,7 @@
   let sourceRootShort = $derived.by(() => {
     const r = projectsStore.active?.source_root;
     if (!r) return "";
-    const parts = r.split("/").filter(Boolean);
+    const parts = r.split(/[\\/]/).filter(Boolean);
     return parts.slice(-2).join("/");
   });
 </script>
@@ -192,17 +224,19 @@
           {#each activeRefs as r (r.path)}
             <div class="relative group w-9 h-9">
               <img
-                src={api.refImageUrl(projectsStore.active.slug, r.path)}
-                alt={r.path.split('/').pop() ?? ''}
+                src={api.refImageUrl(projectsStore.active.slug, r.path, 192)}
+                alt={api.basename(r.path)}
                 title={r.path}
                 loading="lazy"
+                decoding="async"
+                onerror={(e) => { const i = e.currentTarget as HTMLImageElement; i.style.opacity = "0.25"; i.title = `${api.basename(r.path)}: thumbnail failed to load (see server log)`; }}
                 class="w-9 h-9 rounded object-cover bg-ink-800 border border-ink-700"
               />
               <button
                 type="button"
                 onclick={() => removeRef(r.path)}
                 title="Remove reference"
-                aria-label="Remove reference {r.path.split('/').pop()}"
+                aria-label="Remove reference {api.basename(r.path)}"
                 class="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-ink-900 border border-ink-700 text-slate-500 hover:text-red-400 hover:border-red-400/60 text-[9px] leading-none flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
               >✕</button>
             </div>
@@ -211,7 +245,20 @@
       </div>
     {/if}
 
-    <p class="text-[10px] uppercase text-slate-500 tracking-wide mb-2">videos in this project</p>
+    <div class="flex items-center gap-1.5 mb-2">
+      <p class="text-[10px] uppercase text-slate-500 tracking-wide mr-auto">videos in this project</p>
+      {#if projectsStore.active.sources.length > 0}
+        <button type="button" disabled={queueing} onclick={() => processAll("pending")}
+          title="Queue every video that is new, unfinished, or out of date"
+          class="px-3 py-1.5 text-xs rounded gradient-accent text-white disabled:opacity-50">Extract pending</button>
+        <button type="button" disabled={queueing} onclick={() => processAll("rerun")}
+          title="Re-process every extracted video with cached detections (use after adding references)"
+          class="px-3 py-1.5 text-xs rounded bg-ink-800 hover:bg-ink-700 text-slate-300 border border-ink-700 disabled:opacity-50">Re-process all</button>
+        <button type="button" disabled={queueing} onclick={() => processAll("extract")}
+          title="Extract every video from scratch, including finished ones"
+          class="px-3 py-1.5 text-xs rounded bg-ink-800 hover:bg-ink-700 text-slate-300 border border-ink-700 disabled:opacity-50">Extract all from scratch</button>
+      {/if}
+    </div>
     {#if projectsStore.active.sources.length === 0}
       <p class="text-slate-500 text-sm py-8 text-center">No videos yet. Pick a folder above.</p>
     {:else}

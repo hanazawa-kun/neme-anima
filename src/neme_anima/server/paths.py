@@ -1,9 +1,10 @@
 """Path normalization for user-supplied paths.
 
 The web UI runs in the user's browser, which on Windows hosts may submit
-Windows-style paths (``C:\\Users\\me\\foo.mkv``) or ``file://`` URIs even
-when the server is running inside WSL. We normalize them here so the rest
-of the pipeline can treat them as ordinary POSIX paths.
+Windows-style paths (``C:\\Users\\me\\foo.mkv``), UNC shares
+(``\\\\nas\\anime\\ep01.mkv``) or ``file://`` URIs. We normalize them here
+so the rest of the pipeline gets a ``Path`` the running OS understands (a
+native Windows path on Windows; a ``/mnt/<drive>`` path under WSL).
 """
 
 from __future__ import annotations
@@ -51,6 +52,11 @@ def normalize_input_path(raw: str) -> Path:
         # /C:/foo → C:/foo
         if re.match(r"^/[A-Za-z]:", s):
             s = s[1:]
+
+    # UNC share (\\\\server\\share\\...) or extended-length (\\\\?\\C:\\...) path:
+    # only meaningful on native Windows, where pathlib handles them as-is.
+    if sys.platform == "win32" and (s.startswith("\\\\") or s.startswith("//")):
+        return Path(s)
 
     m = _WIN_DRIVE_RE.match(s)
     if m:

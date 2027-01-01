@@ -39,7 +39,7 @@ async def client(app):
 
 
 def _png(path: Path) -> Path:
-    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(path)
+    Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8)).save(path)
     return path
 
 

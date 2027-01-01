@@ -74,3 +74,26 @@ def optional_character_slug(project: Project, raw: str | None) -> str | None:
     if project.character_by_slug(raw) is None:
         raise HTTPException(status_code=404, detail=f"unknown character: {raw}")
     return raw
+
+
+def get_project_root(slug: str, request: Request) -> Path:
+    """Resolve ``{slug}`` to the project folder WITHOUT parsing project.json.
+
+    Image endpoints (thumbnails, full-size frames, reference images) are hit
+    hundreds of times per page load. ``get_project`` re-reads and re-parses
+    ``project.json`` on every call, which dominated thumbnail latency; these
+    routes only need the folder, so they use this cheap registry lookup.
+    """
+    entry = request.app.state.registry.get(slug)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"unknown project: {slug}")
+    root = Path(entry.folder)
+    if not root.is_dir():
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"project folder missing for {slug!r}: {root} — "
+                "it was moved or deleted; restore it or remove the registry entry"
+            ),
+        )
+    return root

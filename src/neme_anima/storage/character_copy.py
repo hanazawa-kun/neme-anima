@@ -4,7 +4,7 @@ Recreates a source character inside a destination project as a brand-new
 character with the same slug + name, and copies over every artifact
 "related to the character only" (refs, source videos that produced kept
 frames, those frames + sidecars + crops, plus identity-scoped settings
-like ``trigger_token`` / ``core_tags`` / ``multiply``).
+like ``trigger_token`` / ``core_tags``).
 
 Conflict semantics — per-object "drop the imported object":
   * Character slug already in dst → :class:`ValueError`.
@@ -98,7 +98,6 @@ def copy_character_to_project(
         new_char.core_tags = list(src_char.core_tags)
         new_char.core_tags_freq_threshold = src_char.core_tags_freq_threshold
         new_char.core_tags_enabled = src_char.core_tags_enabled
-        new_char.multiply = src_char.multiply
         dst.save()
 
     # 4) Resolve src.sources keyed by stem so we can cross-reference each
@@ -193,7 +192,7 @@ def copy_character_to_project(
             (dst.kept_dir / f"{filename}.png").write_bytes(src_png.read_bytes())
             if src_txt.is_file():
                 (dst.kept_dir / f"{filename}.txt").write_text(
-                    src_txt.read_text(encoding="utf-8"), encoding="utf-8",
+                    src_txt.read_text(encoding="utf-8"), encoding="utf-8", newline="\n",
                 )
             if src_crop_png.is_file():
                 (dst.kept_dir / f"{filename}{CROP_SUFFIX}.png").write_bytes(
@@ -202,7 +201,7 @@ def copy_character_to_project(
                 report.crops_copied += 1
             if src_crop_spec.is_file():
                 (dst.kept_dir / f"{filename}.crop.json").write_text(
-                    src_crop_spec.read_text(encoding="utf-8"), encoding="utf-8",
+                    src_crop_spec.read_text(encoding="utf-8"), encoding="utf-8", newline="\n",
                 )
             dst_log.append(FrameRecord(
                 filename=rec.filename, kept=True,

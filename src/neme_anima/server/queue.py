@@ -136,6 +136,18 @@ class JobQueue:
                 return False
         return True
 
+    def next_pending_extract_source(self, project_folder: str, *, current_job_id: str) -> int | None:
+        """``source_idx`` of the next PENDING extract job of ``project_folder`` (queue order), if any."""
+        for j in self._jobs:
+            if j.job_id == current_job_id or j.status != JobStatus.PENDING:
+                continue
+            if j.payload.get("project_folder") == project_folder and j.payload.get("kind") == "extract":
+                try:
+                    return int(j.payload["source_idx"])
+                except (KeyError, TypeError, ValueError):
+                    return None
+        return None
+
     async def wait_idle(self) -> None:
         await self._idle.wait()
 

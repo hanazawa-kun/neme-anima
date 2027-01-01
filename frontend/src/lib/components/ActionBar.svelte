@@ -216,13 +216,17 @@
     if (filenames.length === 0) return;
     exportBusy = true;
     try {
-      const blob = await api.bulkExportFrames(slug, filenames);
-      const url = URL.createObjectURL(blob);
+      const info = await api.prepareFrameExport(slug, filenames);
+      // Native browser download: streams to disk, no Blob held in memory.
       const a = document.createElement("a");
-      a.href = url;
+      a.href = info.url;
       a.download = `${slug}-export.zip`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      if (info.missing.length > 0) {
+        toasts.error(`${info.missing.length} selected frame(s) were missing on disk and skipped`);
+      }
     } catch (e) {
       toasts.error(`Export failed: ${e}`);
     } finally {

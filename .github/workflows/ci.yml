@@ -12,8 +12,12 @@ concurrency:
 
 jobs:
   backend-tests:
-    name: Backend (pytest)
-    runs-on: ubuntu-latest
+    name: Backend (pytest, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     timeout-minutes: 15
 
     steps:
@@ -36,6 +40,7 @@ jobs:
       # and the unit tests in these files exercise the wrapped library code
       # directly. Everything else, minus tests marked `gpu`, runs here.
       - name: Run pytest
+        shell: bash
         run: |
           uv run --no-sync pytest -m 'not gpu' \
             --ignore=tests/test_detect.py \

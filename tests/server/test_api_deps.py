@@ -40,7 +40,7 @@ async def test_unknown_project_404_is_consistent_across_routers(client):
     for url in (
         "/api/projects/nope/frames",
         "/api/projects/nope/characters",
-        "/api/projects/nope/training/config",
+        "/api/projects/nope/sources/0/duration",
     ):
         resp = await client.get(url)
         assert resp.status_code == 404, url

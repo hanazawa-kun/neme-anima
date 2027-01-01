@@ -140,3 +140,286 @@ def test_detect_scenes_returns_at_least_one_for_static_clip(tmp_path: Path):
     assert len(scenes) == 1
     assert scenes[0].start_frame == 0
     assert scenes[0].end_frame >= 30
+
+
+# ---------------------------------------------------------------- decoder fallback
+
+
+def _make_clip(path, n=60):
+    """Tiny synthetic MP4 where frame i has a distinct brightness."""
+    import cv2
+    import numpy as np
+
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 24, (64, 48))
+    if not w.isOpened():
+        import pytest
+
+        pytest.skip("OpenCV build cannot write mp4v")
+    for i in range(n):
+        w.write(np.full((48, 64, 3), (i * 4) % 256, dtype=np.uint8))
+    w.release()
+    return path
+
+
+def test_opencv_backend_reads_frames_in_any_order(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEME_DECODER", "opencv")
+    from neme_anima.video import Video
+
+    v = Video(_make_clip(tmp_path / "c.mp4"))
+    assert v.backend == "opencv" and v.num_frames == 60
+    batch = v.get_batch([40, 3, 41, 3])  # unsorted, with a repeat
+    assert batch.shape == (4, 48, 64, 3)
+    assert abs(int(batch[0].mean()) - (40 * 4) % 256) < 12
+    assert abs(int(batch[1].mean()) - 12) < 12
+    assert (batch[1] == batch[3]).all()
+    assert v.get(59).shape == (48, 64, 3)
+
+
+def test_out_of_range_frame_is_an_explicit_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEME_DECODER", "opencv")
+    from neme_anima.video import Video, VideoDecodeError
+
+    v = Video(_make_clip(tmp_path / "c.mp4"))
+    import pytest
+
+    with pytest.raises(VideoDecodeError, match="outside 0..59"):
+        v.get(60)
+
+
+def test_default_decoder_is_opencv(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    import neme_anima.video as vm
+
+    assert vm.decoder_policy().primary == "opencv"
+    assert vm.decoder_policy().fallback == "decord"
+    for value in ("", "auto", "AUTO", " opencv "):
+        monkeypatch.setenv("NEME_DECODER", value)
+        assert vm.decoder_policy().primary == "opencv"
+    v = vm.Video(_make_clip(tmp_path / "c.mp4"))
+    assert v.backend == "opencv"
+
+
+def test_decoder_can_be_switched_with_the_environment(monkeypatch):
+    import neme_anima.video as vm
+
+    monkeypatch.setenv("NEME_DECODER", "decord")
+    pol = vm.decoder_policy()
+    assert (pol.primary, pol.fallback) == ("decord", "opencv")
+    monkeypatch.setenv("NEME_DECODER_FALLBACK", "0")
+    assert vm.decoder_policy().fallback is None
+
+
+def test_unknown_decoder_value_is_reported_not_silently_used(monkeypatch, caplog):
+    import logging
+
+    import neme_anima.video as vm
+
+    vm._warned_values.discard("opnecv")
+    monkeypatch.setenv("NEME_DECODER", "opnecv")
+    with caplog.at_level(logging.WARNING):
+        pol = vm.decoder_policy()
+    assert pol.primary == "opencv" and pol.invalid == "opnecv"
+    assert "unknown decoder 'opnecv'" in caplog.text
+
+
+def test_open_failure_falls_back_and_logs_the_traceback(tmp_path, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    monkeypatch.delenv("NEME_DECODER_FALLBACK", raising=False)
+    import neme_anima.video as vm
+
+    class Boom:
+        def __init__(self, *a, **k):
+            raise OSError("opencv DLL exploded")
+
+    class Ok:
+        name = "decord"
+        fps = 24.0
+        num_frames = 60
+
+        def __init__(self, *a, **k):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vm, "_OpenCVBackend", Boom)
+    monkeypatch.setattr(vm, "_DecordBackend", Ok)
+    with caplog.at_level(logging.WARNING):
+        v = vm.Video(_make_clip(tmp_path / "c.mp4"))
+    assert v.backend == "decord"
+    assert "falling back to decord" in caplog.text
+    record = next(r for r in caplog.records if "falling back" in r.getMessage())
+    assert record.exc_info and "opencv DLL exploded" in str(record.exc_info[1])
+
+
+def test_both_decoders_failing_names_both_causes(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    import neme_anima.video as vm
+    import pytest
+
+    class A:
+        def __init__(self, *a, **k):
+            raise OSError("opencv nope")
+
+    class B:
+        def __init__(self, *a, **k):
+            raise OSError("decord nope")
+
+    monkeypatch.setattr(vm, "_OpenCVBackend", A)
+    monkeypatch.setattr(vm, "_DecordBackend", B)
+    with pytest.raises(vm.VideoDecodeError) as ei:
+        vm.Video(_make_clip(tmp_path / "c.mp4"))
+    assert "opencv nope" in str(ei.value) and "decord nope" in str(ei.value)
+
+
+def test_fallback_disabled_raises_the_first_error_with_a_hint(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEME_DECODER", "decord")
+    monkeypatch.setenv("NEME_DECODER_FALLBACK", "0")
+    import neme_anima.video as vm
+    import pytest
+
+    class Boom:
+        def __init__(self, *a, **k):
+            raise OSError("nope")
+
+    monkeypatch.setattr(vm, "_DecordBackend", Boom)
+    with pytest.raises(vm.VideoDecodeError, match="decord failed to open") as ei:
+        vm.Video(_make_clip(tmp_path / "c.mp4"))
+    assert "NEME_DECODER_FALLBACK=0" in str(ei.value)
+
+
+def test_memory_error_on_open_is_never_turned_into_a_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    import neme_anima.video as vm
+    import pytest
+
+    class Boom:
+        def __init__(self, *a, **k):
+            raise MemoryError("no memory")
+
+    monkeypatch.setattr(vm, "_OpenCVBackend", Boom)
+    with pytest.raises(MemoryError):
+        vm.Video(_make_clip(tmp_path / "c.mp4"))
+
+
+class _Flaky:
+    """Backend whose reads fail until told otherwise."""
+
+    def __init__(self, name, fail, calls):
+        self.name, self.fail, self.calls = name, fail, calls
+        self.fps, self.num_frames = 24.0, 60
+
+    def get(self, idx):
+        import numpy as np
+
+        self.calls.append((self.name, idx))
+        if self.fail:
+            raise RuntimeError(f"{self.name} read error")
+        return np.zeros((4, 4, 3), np.uint8)
+
+    def get_batch(self, idxs):
+        import numpy as np
+
+        self.calls.append((self.name, tuple(idxs)))
+        if self.fail:
+            raise RuntimeError(f"{self.name} read error")
+        return np.zeros((len(idxs), 4, 4, 3), np.uint8)
+
+    def close(self):
+        pass
+
+
+def _patch_flaky(monkeypatch, primary_fails, fallback_fails):
+    import neme_anima.video as vm
+
+    calls: list = []
+    monkeypatch.setattr(vm, "_OpenCVBackend", lambda p, t: _Flaky("opencv", primary_fails, calls))
+    monkeypatch.setattr(vm, "_DecordBackend", lambda p, t: _Flaky("decord", fallback_fails, calls))
+    return calls
+
+
+def test_read_failure_switches_to_the_other_decoder_once_and_retries(tmp_path, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    monkeypatch.delenv("NEME_DECODER_FALLBACK", raising=False)
+    import neme_anima.video as vm
+
+    calls = _patch_flaky(monkeypatch, primary_fails=True, fallback_fails=False)
+    v = vm.Video(tmp_path / "x.mp4")
+    with caplog.at_level(logging.WARNING):
+        out = v.get_batch([1, 2, 3])
+    assert out.shape[0] == 3 and v.backend == "decord"
+    assert calls == [("opencv", (1, 2, 3)), ("decord", (1, 2, 3))]
+    assert v.fallbacks and v.fallbacks[0]["from"] == "opencv" and v.fallbacks[0]["to"] == "decord"
+    rec = next(r for r in caplog.records if "switching this reader" in r.getMessage())
+    assert rec.exc_info and "opencv read error" in str(rec.exc_info[1])
+    v.get(5)  # sticky: no ping-pong back to the first decoder
+    assert calls[-1] == ("decord", 5)
+    v.recycle()
+    assert v.backend in ("decord",) and v.get(6).shape == (4, 4, 3)
+
+
+def test_read_failure_on_both_decoders_raises_one_error_naming_both(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    monkeypatch.delenv("NEME_DECODER_FALLBACK", raising=False)
+    import neme_anima.video as vm
+    import pytest
+
+    _patch_flaky(monkeypatch, primary_fails=True, fallback_fails=True)
+    v = vm.Video(tmp_path / "x.mp4")
+    with pytest.raises(vm.VideoDecodeError) as ei:
+        v.get(3)
+    assert "opencv read error" in str(ei.value) and "decord read error" in str(ei.value)
+    with pytest.raises(vm.VideoDecodeError):  # still no third attempt
+        v.get(4)
+
+
+def test_read_failure_without_fallback_keeps_the_original_behaviour(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    monkeypatch.setenv("NEME_DECODER_FALLBACK", "0")
+    import neme_anima.video as vm
+    import pytest
+
+    calls = _patch_flaky(monkeypatch, primary_fails=True, fallback_fails=False)
+    v = vm.Video(tmp_path / "x.mp4")
+    with pytest.raises(vm.VideoDecodeError, match="opencv failed on frame 3"):
+        v.get(3)
+    assert calls == [("opencv", 3)] and v.backend == "opencv"
+
+
+def test_memory_error_on_read_is_never_turned_into_a_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEME_DECODER", raising=False)
+    import neme_anima.video as vm
+    import pytest
+
+    class Oom(_Flaky):
+        def get(self, idx):
+            raise MemoryError("oom")
+
+    calls: list = []
+    monkeypatch.setattr(vm, "_OpenCVBackend", lambda p, t: Oom("opencv", False, calls))
+    monkeypatch.setattr(vm, "_DecordBackend", lambda p, t: _Flaky("decord", False, calls))
+    v = vm.Video(tmp_path / "x.mp4")
+    with pytest.raises(MemoryError):
+        v.get(1)
+    assert v.backend == "opencv" and not v.fallbacks
+
+
+def test_selftest_reports_each_decoder_and_survives_a_broken_one(monkeypatch):
+    import neme_anima.video as vm
+
+    class Boom:
+        def __init__(self, *a, **k):
+            raise OSError("decord is not installed")
+
+    monkeypatch.setattr(vm, "_DecordBackend", Boom)
+    res = {r["name"]: r for r in vm.selftest_decoders(frames=16, size=(64, 48))}
+    if "*" in res:
+        import pytest
+
+        pytest.skip("OpenCV build cannot write mp4v")
+    assert res["opencv"]["ok"] and res["opencv"]["ms_per_frame"] is not None
+    assert not res["decord"]["ok"] and "decord is not installed" in res["decord"]["detail"]

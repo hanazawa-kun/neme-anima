@@ -1,9 +1,8 @@
 """Tests for the new character endpoints: core-tags compute + PATCH fields,
-balancing preview, and the staged-pruning behaviour exposed by training.
+and the persisted core-tag settings.
 
 The character config persistence path (PATCH → save → load round-trip) is
-covered with the API; the algorithmic behaviour is in test_core_tags.py
-and test_balancing.py.
+covered with the API; the algorithmic behaviour is in test_core_tags.py.
 """
 
 from __future__ import annotations
@@ -123,7 +122,6 @@ async def test_patch_character_persists_core_tags_fields(
             "core_tags": ["blue_eyes", "  hairband  ", "", "  "],
             "core_tags_freq_threshold": 0.4,
             "core_tags_enabled": True,
-            "multiply": 2.5,
         },
     )
     assert resp.status_code == 200
@@ -132,7 +130,6 @@ async def test_patch_character_persists_core_tags_fields(
     assert c.core_tags == ["blue_eyes", "hairband"]
     assert c.core_tags_freq_threshold == 0.4
     assert c.core_tags_enabled is True
-    assert c.multiply == 2.5
 
 
 async def test_patch_character_clamps_threshold(client, project: Project):
@@ -146,31 +143,3 @@ async def test_patch_character_clamps_threshold(client, project: Project):
     assert resp.status_code == 200
     reloaded = Project.load(project.root)
     assert reloaded.character_by_slug(DEFAULT_CHARACTER_SLUG).core_tags_freq_threshold == 0.01
-
-
-async def test_balancing_preview_endpoint(client, project: Project):
-    """GET /balancing/preview returns the per-character row table with
-    auto, manual (override), and effective multipliers — enough for the
-    UI to render the column comparison without further math."""
-    for i in range(100):
-        _seed_kept(project, filename=f"yui_{i}",
-                   character_slug=DEFAULT_CHARACTER_SLUG, tags="x")
-    for i in range(50):
-        _seed_kept(project, filename=f"mio_{i}",
-                   character_slug="mio", tags="x")
-    resp = await client.get(f"/api/projects/{project.slug}/balancing/preview")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["total_frames"] == 150
-    by_slug = {r["character_slug"]: r for r in body["rows"]}
-    assert by_slug[DEFAULT_CHARACTER_SLUG]["frame_count"] == 100
-    assert by_slug["mio"]["frame_count"] == 50
-    # Mio has fewer frames than the mean (75) so it gets a multiplier > 1.
-    assert by_slug["mio"]["effective_multiply"] > 1.0
-    # Yui is above the mean → floored at 1.0.
-    assert by_slug[DEFAULT_CHARACTER_SLUG]["effective_multiply"] == 1.0
-
-
-async def test_balancing_preview_unknown_project_404(client):
-    resp = await client.get("/api/projects/ghost/balancing/preview")
-    assert resp.status_code == 404

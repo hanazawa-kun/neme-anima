@@ -423,7 +423,7 @@
     }
   }
 
-  let basename = $derived(source.path.split("/").pop() ?? source.path);
+  let basename = $derived(api.basename(source.path));
 </script>
 
 <svelte:window onkeydown={handleKey} />

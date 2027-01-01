@@ -23,9 +23,6 @@ class Event:
       - "job.frame"        payload: { job_id, filename, kept }      — a new frame was written
       - "job.log"          payload: { job_id, level, line }         — log line emitted by the worker
       - "job.done"         payload: { job_id, kept, rejected }      — job finished
-      - "training.status"  payload: { slug, running, state }        — training run state changed
-      - "training.log"     payload: { slug, stream, line, t }       — one trainer log line
-      - "training.sample"  payload: { slug, run_name, epoch }       — sample images written
     """
     type: str
     payload: dict[str, Any] = field(default_factory=dict)

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from neme_anima.fsutil import safe_unlink
 from neme_anima.server import video_ops
 from neme_anima.server.api import deps
 from neme_anima.server.paths import normalize_input_path
@@ -22,6 +24,13 @@ router = APIRouter(prefix="/api/projects", tags=["sources"])
 
 class AddSourcesBody(BaseModel):
     paths: list[str]
+
+
+class ProcessAllBody(BaseModel):
+    # pending = extract what is not finished/current; extract = everything from
+    # scratch; rerun = re-process every video that has a detection cache.
+    mode: Literal["pending", "extract", "rerun"] = "pending"
+    dry_run: bool = False
 
 
 class ImportFolderBody(BaseModel):
@@ -211,10 +220,11 @@ async def wipe_preview(
     # Rejected files always wipe — count separately so the UI can
     # surface them as "diagnostic samples" distinct from character data.
     rejected_total = 0
-    if project.rejected_dir.exists():
-        for f in project.rejected_dir.iterdir():
-            if f.is_file() and f.name.startswith(prefix):
-                rejected_total += 1
+    for folder in (project.rejected_dir, project.low_quality_dir):  # low_quality: Fase 3
+        if folder.exists():
+            for f in folder.iterdir():
+                if f.is_file() and f.name.startswith(prefix):
+                    rejected_total += 1
 
     return {
         "video_stem": video_stem,
@@ -230,6 +240,66 @@ async def wipe_preview(
             "total": int(sum(to_preserve.values())),
         },
     }
+
+
+@router.post("/{slug}/sources/process-all")
+async def process_all(
+    body: ProcessAllBody,
+    request: Request,
+    project: Project = Depends(deps.get_project),  # noqa: B008
+) -> dict:
+    """Queue many videos at once (the GUI counterpart of `project extract`).
+
+    ``dry_run`` reports what would be queued and destroyed, so the UI can ask first.
+    """
+    from neme_anima.extraction_cache import cache_state_for_source, is_complete
+    from neme_anima.pipeline import _refs_by_character, _resolve_thresholds
+
+    queue = request.app.state.queue
+    folder = str(project.root.resolve())
+    thresholds = _resolve_thresholds(project)
+    selected: list[int] = []
+    skipped: list[dict] = []
+    kept_to_wipe = no_refs = 0
+    for idx, source in enumerate(project.sources):
+        stem = project.video_stem(idx)
+        reason = None
+        if not Path(source.path).is_file():
+            reason = "file missing"
+        elif any(
+            j.status.value in ("pending", "running")
+            and j.payload.get("project_folder") == folder
+            and j.payload.get("source_idx") == idx
+            for j in queue.snapshot()
+        ):
+            reason = "already queued"
+        else:
+            state = cache_state_for_source(project, idx, thresholds)
+            if body.mode == "pending" and state == "current" and is_complete(project, stem):
+                reason = "already done"
+            elif body.mode == "rerun" and state == "none":
+                reason = "not extracted yet"
+        if reason:
+            skipped.append({"source_idx": idx, "reason": reason})
+            continue
+        selected.append(idx)
+        preview = await wipe_preview(idx, project, source)
+        kept_to_wipe += sum(preview["to_wipe"]["by_character"].values())
+        no_refs += not any(_refs_by_character(project, idx).values())
+
+    jobs: list[dict] = []
+    if not body.dry_run:
+        kind = "rerun" if body.mode == "rerun" else "extract"
+        for idx in selected:
+            payload = {"kind": kind, "project_folder": folder,
+                       "project_slug": project.slug, "source_idx": idx}
+            if kind == "rerun":
+                payload["video_stem"] = project.video_stem(idx)
+            jobs.append({"job_id": await queue.submit(payload), "source_idx": idx, "kind": kind})
+    return {"selected": selected, "skipped": skipped, "kept_to_wipe": kept_to_wipe,
+            "no_refs": no_refs, "jobs": jobs,
+            "auto_delete_rejected": project.auto_delete_rejected,
+            "pause_before_tag": project.pause_before_tag}
 
 
 @router.post("/{slug}/sources/{idx}/extract", status_code=202)
@@ -559,7 +629,7 @@ async def delete_preview(
     for m in modes:
         cache_path = video_ops._preview_cache_path(project, video_path, m)
         if cache_path.exists():
-            cache_path.unlink(missing_ok=True)
+            safe_unlink(cache_path)
             removed.append(m)
         video_ops._CONVERT_JOBS.pop((str(video_path.resolve()), m), None)
     return {"removed": removed}

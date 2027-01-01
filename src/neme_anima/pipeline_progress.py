@@ -10,8 +10,18 @@ the WebSocket broadcaster.
 from __future__ import annotations
 
 
+class PipelineCancelled(Exception):
+    """Raised inside the pipeline when the user cancelled the running job."""
+
+
 class PipelineProgress:
     """No-op base class. Override the methods you care about."""
+
+    def raise_if_cancelled(self) -> None:
+        """Called by every long loop / worker task; raises
+        :class:`PipelineCancelled` once the job was cancelled. No-op here so
+        CLI runs and tests are unaffected."""
+        ...
 
     def stage_start(self, key: str, label: str, *, total: int = 0, message: str = "") -> None:
         ...

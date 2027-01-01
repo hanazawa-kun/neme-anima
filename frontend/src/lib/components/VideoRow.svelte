@@ -69,9 +69,21 @@
     );
   }
 
+  function confirmNoRefs(): boolean {
+    if (activeRefs > 0) return true;
+    return confirm(
+      "No active reference image for this video. Every person is saved as unmatched "
+      + "(group them later with `neme-anima project cluster`)."
+      + (projectsStore.active?.auto_delete_rejected
+        ? "\n\nWARNING: 'auto delete rejected' is ON, so those crops will be DELETED."
+        : "")
+      + "\n\nContinue?",
+    );
+  }
+
   async function run() {
     const slug = projectsStore.active?.slug;
-    if (!slug || busy) return;
+    if (!slug || busy || !confirmNoRefs()) return;
     busy = true;
     try {
       const preview = await api.sourceWipePreview(slug, sourceIdx);
@@ -87,7 +99,7 @@
 
   async function rerun() {
     const slug = projectsStore.active?.slug;
-    if (!slug || busy) return;
+    if (!slug || busy || !confirmNoRefs()) return;
     busy = true;
     try {
       const preview = await api.sourceWipePreview(slug, sourceIdx);
@@ -130,14 +142,14 @@
   }
 
   async function remove() {
-    if (!confirm(`Remove ${source.path.split("/").pop()} from project?`)) return;
+    if (!confirm(`Remove ${api.basename(source.path)} from project?`)) return;
     const slug = projectsStore.active?.slug;
     if (!slug) return;
     await api.removeSource(slug, sourceIdx);
     if (projectsStore.active) await projectsStore.load(projectsStore.active.slug);
   }
 
-  let basename = $derived(source.path.split("/").pop() ?? source.path);
+  let basename = $derived(api.basename(source.path));
   let thumbUrl = $derived.by(() => {
     const slug = projectsStore.active?.slug;
     return slug ? api.sourceThumbnailUrl(slug, sourceIdx) : "";
@@ -172,36 +184,37 @@
    *  there's a fresh cache and no scan-affecting threshold has changed
    *  — the user would just be paying the YOLO cost again for no reason. */
   let extractDisabled = $derived(
-    actionsDisabled || activeRefs === 0 || cacheState === "current",
+    actionsDisabled || (cacheState === "current" && !source.interrupted),
   );
   let extractTooltip = $derived(
     pipelineActive
       ? "Pipeline already running"
-      : activeRefs === 0
-        ? "Add or enable at least one reference image for any character"
+      : source.interrupted
+        ? "The last run did not finish — Extract runs this video again"
         : cacheState === "current"
           ? "Already extracted with these scan settings — use Re-process to re-evaluate identification, frames, dedup, or tags"
           : cacheState === "stale"
-            ? "Scene / detection / tracking settings changed since last extract — Extract will rebuild the detection cache"
-            : "Run the full pipeline: detect every character in every scene, track them, identify, crop, and tag",
+            ? "Extract will rebuild the detection cache. Why: " +
+              (source.extraction_cache_reason || "scene / detection / tracking settings changed since the last extract")
+            : activeRefs === 0
+              ? "Extract without references: everyone is saved as unmatched"
+              : "Run the full pipeline: detect every character in every scene, track them, identify, crop, and tag",
   );
   /** Visual emphasis: primary when there's no cache OR cache went stale,
    *  muted when we'd rather the user click Re-process. */
   let extractPrimary = $derived(
-    cacheState === "none" || cacheState === "stale",
+    cacheState === "none" || cacheState === "stale" || !!source.interrupted,
   );
 
   /** Re-process replays identification/selection/crop/dedup/tag with
    *  the cached scenes + tracklets. Disabled when there's no cache. */
   let rerunDisabled = $derived(
-    actionsDisabled || activeRefs === 0 || cacheState === "none",
+    actionsDisabled || cacheState === "none",
   );
   let rerunTooltip = $derived(
     pipelineActive
       ? "Pipeline already running"
-      : activeRefs === 0
-        ? "Add or enable at least one reference image for any character"
-        : cacheState === "none"
+      : cacheState === "none"
           ? "No detection cache yet — run Extract first to build it"
           : cacheState === "stale"
             ? "Detection cache is stale (scan settings changed) — Re-process will use the OLD detections; consider Extract instead"
@@ -285,6 +298,9 @@
   <div class="min-w-0 flex flex-col gap-1.5">
     <div class="flex items-center gap-2 min-w-0">
       <span class="text-sm text-slate-200 font-medium truncate" title={source.path}>{basename}</span>
+      {#if source.interrupted && !pipelineActive}
+        <span class="text-[10px] text-amber-300 flex-shrink-0">interrupted: not finished</span>
+      {/if}
     </div>
     <!-- One labeled strip per character with refs. The label carries the
          character's palette dot so the row's strips line up visually
@@ -350,7 +366,7 @@
           ? 'gradient-accent text-white shadow-[0_2px_8px_rgba(99,102,241,0.3)]'
           : 'bg-ink-800 hover:bg-ink-700 text-slate-300 border border-ink-700'}"
     >
-      Extract{#if cacheState === "stale"}
+      {activeRefs === 0 ? "Extract (no refs)" : "Extract"}{#if cacheState === "stale"}
         <!-- Subtle warning glyph: the existing detection cache no longer
              reflects the current scene/detect/track settings. Click to
              rebuild from scratch. -->

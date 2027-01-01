@@ -32,9 +32,17 @@ async def client(app):
         yield c
 
 
-def _png(path: Path) -> Path:
-    Image.fromarray(np.zeros((4, 4, 3), dtype=np.uint8)).save(path)
+def _png(path: Path, side: int = 64) -> Path:
+    Image.fromarray(np.zeros((side, side, 3), dtype=np.uint8)).save(path)
     return path
+
+
+def _png_bytes(side: int = 64, value: int = 0) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    Image.fromarray(np.full((side, side, 3), value, dtype=np.uint8)).save(buf, format="PNG")
+    return buf.getvalue()
 
 
 async def test_add_ref(client, project: Project, tmp_path: Path):
@@ -53,7 +61,7 @@ async def test_add_ref(client, project: Project, tmp_path: Path):
 
 async def test_upload_refs_copies_bytes(client, project: Project):
     files = {
-        "files": ("portrait.png", b"\x89PNG\r\n\x1a\n--PNGDATA--", "image/png"),
+        "files": ("portrait.png", _png_bytes(), "image/png"),
     }
     # httpx.AsyncClient supports `files` kwarg on POST for multipart.
     resp = await client.post(f"/api/projects/{project.slug}/refs/upload", files=files)
@@ -62,13 +70,13 @@ async def test_upload_refs_copies_bytes(client, project: Project):
     assert len(body["added"]) == 1
     saved = Path(body["added"][0])
     assert saved.parent == (project.root / "refs").resolve()
-    assert saved.read_bytes().startswith(b"\x89PNG")
+    assert saved.read_bytes() == _png_bytes()
 
 
 async def test_upload_multiple_refs_collide_safely(client, project: Project):
     files = [
-        ("files", ("ref.png", b"AAAA", "image/png")),
-        ("files", ("ref.png", b"BBBB", "image/png")),
+        ("files", ("ref.png", _png_bytes(64, 10), "image/png")),
+        ("files", ("ref.png", _png_bytes(64, 200), "image/png")),
     ]
     resp = await client.post(f"/api/projects/{project.slug}/refs/upload", files=files)
     assert resp.status_code == 200, resp.text
@@ -79,12 +87,13 @@ async def test_upload_multiple_refs_collide_safely(client, project: Project):
 
 
 async def test_get_ref_image_serves_bytes(client, project: Project):
-    files = {"files": ("portrait.png", b"\x89PNG\r\nDATA", "image/png")}
+    files = {"files": ("portrait.png", _png_bytes(), "image/png")}
     resp = await client.post(f"/api/projects/{project.slug}/refs/upload", files=files)
     saved = Path(resp.json()["added"][0])
     img = await client.get(f"/api/projects/{project.slug}/refs/{saved.name}/image")
     assert img.status_code == 200
     assert img.content == saved.read_bytes()
+    assert img.headers["content-type"] == "image/png"
 
 
 async def test_get_ref_image_rejects_traversal(client, project: Project):
@@ -126,3 +135,77 @@ async def test_remove_ref_strips_from_excluded(client, project: Project, tmp_pat
     assert reloaded.sources[0].excluded_refs == {"default": [b_in_proj]}
     assert not Path(a_in_proj).exists()
     assert Path(b_in_proj).exists()
+
+
+# ---------------------------------------------------------------- regressions
+
+
+async def test_ref_thumbnail_is_small_jpeg(client, project: Project):
+    files = {"files": ("big.png", _png_bytes(1024, 120), "image/png")}
+    saved = Path((await client.post(
+        f"/api/projects/{project.slug}/refs/upload", files=files)).json()["added"][0])
+    resp = await client.get(
+        f"/api/projects/{project.slug}/refs/{saved.name}/image?size=96")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    with Image.open(__import__("io").BytesIO(resp.content)) as im:
+        assert max(im.size) == 96
+    assert len(resp.content) < saved.stat().st_size
+
+
+async def test_ref_image_accepts_windows_style_stored_path(client, project: Project):
+    """Regression: the UI used to send the whole stored path
+    (``C:\\...\\refs\\name.png``) because it only split on ``/``; the server
+    answered 400 and every reference thumbnail was blank on Windows."""
+    files = {"files": ("portrait.png", _png_bytes(), "image/png")}
+    saved = Path((await client.post(
+        f"/api/projects/{project.slug}/refs/upload", files=files)).json()["added"][0])
+    from urllib.parse import quote
+
+    win_path = "C:\\Users\\me\\proj\\refs\\" + saved.name
+    resp = await client.get(
+        f"/api/projects/{project.slug}/refs/{quote(win_path, safe='')}/image?size=96")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+
+
+async def test_backslash_traversal_is_still_rejected(client, project: Project):
+    from urllib.parse import quote
+
+    name = quote("..\\..\\project.json", safe="")
+    resp = await client.get(f"/api/projects/{project.slug}/refs/{name}/image")
+    assert resp.status_code in (400, 404)
+
+
+async def test_upload_rejects_non_image_with_reason(client, project: Project):
+    files = {"files": ("notes.png", b"definitely not a png", "image/png")}
+    resp = await client.post(f"/api/projects/{project.slug}/refs/upload", files=files)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["added"] == []
+    assert body["skipped"] == ["notes.png"]
+    assert "not a readable image" in body["errors"][0]["reason"]
+    assert Project.load(project.root).refs == []
+    assert not any((project.root / "refs").glob("notes*"))
+
+
+async def test_upload_rejects_tiny_image(client, project: Project):
+    files = {"files": ("dot.png", _png_bytes(4), "image/png")}
+    body = (await client.post(f"/api/projects/{project.slug}/refs/upload", files=files)).json()
+    assert body["added"] == []
+    assert "need at least" in body["errors"][0]["reason"]
+
+
+async def test_add_ref_by_path_reports_missing_file(client, project: Project, tmp_path: Path):
+    resp = await client.post(
+        f"/api/projects/{project.slug}/refs", json={"paths": [str(tmp_path / "nope.png")]})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["added"] == []
+    assert body["errors"][0]["reason"] == "file not found"
+
+
+async def test_windows_reserved_upload_name_is_sanitised(client, project: Project):
+    files = {"files": ("con.png", _png_bytes(), "image/png")}
+    body = (await client.post(f"/api/projects/{project.slug}/refs/upload", files=files)).json()
+    assert Path(body["added"][0]).name == "_con.png"

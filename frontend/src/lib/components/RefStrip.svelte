@@ -38,6 +38,26 @@
     if (projectsStore.active) await projectsStore.load(projectsStore.active.slug);
   }
 
+  /** Replace a failed <img> with a visible placeholder that carries the
+   *  server's reason (never a silent blank tile). */
+  async function markBroken(e: Event, path: string) {
+    const img = e.currentTarget as HTMLImageElement;
+    img.style.display = "none";
+    const parent = img.parentElement;
+    if (!parent || parent.querySelector("[data-broken]")) return;
+    let reason = "image could not be loaded";
+    try {
+      const r = await fetch(img.src);
+      if (!r.ok) reason = ((await r.json())?.detail as string) ?? `HTTP ${r.status}`;
+    } catch { /* keep generic reason */ }
+    const el = document.createElement("span");
+    el.dataset.broken = "1";
+    el.textContent = "⚠";
+    el.title = `${api.basename(path)}: ${reason}`;
+    el.className = "absolute inset-0 flex items-center justify-center text-amber-400 text-xs";
+    parent.appendChild(el);
+  }
+
   let slug = $derived(projectsStore.active?.slug ?? "");
 </script>
 
@@ -54,9 +74,11 @@
     >
       {#if slug}
         <img
-          src={api.refImageUrl(slug, path)}
-          alt={path.split('/').pop() ?? ''}
+          src={api.refImageUrl(slug, path, 96)}
+          alt={api.basename(path)}
           loading="lazy"
+          decoding="async"
+          onerror={(e) => markBroken(e, path)}
           class="w-full h-full object-cover"
         />
       {/if}

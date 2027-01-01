@@ -384,7 +384,7 @@ async def test_segments_flip_extraction_cache_to_stale(
     cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_dir / "tracklets.parquet").write_bytes(b"stub")
     project_for_stamp = Project.load(project.root)
-    stamp_meta(project_for_stamp, "ep", Thresholds())
+    stamp_meta(project_for_stamp, "ep", Thresholds(), decoder="opencv")
 
     fresh = Project.load(project.root)
     assert cache_state_for_source(fresh, 0, Thresholds()) == "current"

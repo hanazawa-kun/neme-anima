@@ -7,9 +7,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
-from PIL import Image
-
 from imgutils.metrics import ccip_extract_feature
+from PIL import Image
 
 from neme_anima.config import FrameSelectConfig
 from neme_anima.detect import Detection, DetectionKind

@@ -1,4 +1,4 @@
-"""Per-scene tracking with ByteTrack.
+"""Per-scene tracking with ByteTrack (``bytetrack.ByteTrackCore``, no supervision).
 
 Tracklet IDs are scoped to a single scene: a fresh tracker is constructed for each
 scene so identities never persist across hard cuts.
@@ -6,16 +6,14 @@ scene so identities never persist across hard cuts.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
 
+from neme_anima.bytetrack import ByteTrackCore
 from neme_anima.config import TrackConfig
 from neme_anima.detect import Detection, FrameDetections
-
-if TYPE_CHECKING:
-    import supervision as sv
 
 
 @dataclass(frozen=True)
@@ -50,20 +48,28 @@ class Tracklet:
         return (self.end_frame - self.start_frame + 1) / fps if fps > 0 else 0.0
 
 
-def _persons_to_sv_detections(
-    persons: tuple[Detection, ...]
-) -> sv.Detections:
-    """Build a supervision.Detections object from a tuple of person Detections."""
-    import supervision as sv
+def effective_track_fps(video_fps: float, stride: int) -> float:
+    """Laju langkah tracker: fps video dibagi ``frame_stride``.
 
-    if not persons:
-        return sv.Detections.empty()
-    xyxy = np.array(
-        [[p.x1, p.y1, p.x2, p.y2] for p in persons], dtype=np.float32
+    Tracker hanya melihat setiap ``stride``-frame, jadi ``track_buffer`` (langkah
+    pada 30 fps) harus dihitung terhadap laju itu. v4 memakai ``round(fps)`` dan
+    membuat buffer ~4 dtk, bukan ~1 dtk. ``NEME_TRACK_LEGACY_FPS=1`` mengembalikan v4.
+    """
+    if os.environ.get("NEME_TRACK_LEGACY_FPS", "").strip() not in ("", "0"):
+        return float(int(round(video_fps)) or 30)
+    if video_fps <= 0:
+        return 30.0
+    return video_fps / max(1, int(stride))
+
+
+def make_tracker(config: TrackConfig) -> ByteTrackCore:
+    return ByteTrackCore(
+        track_activation_threshold=config.track_thresh,
+        minimum_matching_threshold=config.match_thresh,
+        frame_rate=config.frame_rate,
+        lost_track_buffer=config.track_buffer,
+        minimum_consecutive_frames=1,
     )
-    conf = np.array([p.score for p in persons], dtype=np.float32)
-    class_id = np.zeros(len(persons), dtype=int)  # single class: person
-    return sv.Detections(xyxy=xyxy, confidence=conf, class_id=class_id)
 
 
 def track_scene(
@@ -73,52 +79,28 @@ def track_scene(
 ) -> list[Tracklet]:
     """Run ByteTrack on the person detections of all frames in one scene.
 
+    ``config.frame_rate`` is the tracker step rate (see ``effective_track_fps``).
     Returns a list of tracklets. Tracklet ids are unique within the scene only.
     """
-    import supervision as sv
-
-    tracker = sv.ByteTrack(
-        track_activation_threshold=config.track_thresh,
-        minimum_matching_threshold=config.match_thresh,
-        frame_rate=config.frame_rate,
-        lost_track_buffer=config.track_buffer,
-        minimum_consecutive_frames=1,
-    )
-
+    tracker = make_tracker(config)
     items_by_id: dict[int, list[TrackedDetection]] = {}
 
     for fd in scene_frames:
-        if not fd.persons:
-            # Even with no detections, advance the tracker so frames are accounted for.
-            tracker.update_with_detections(sv.Detections.empty())
-            continue
-
-        sv_dets = _persons_to_sv_detections(fd.persons)
-        tracked = tracker.update_with_detections(sv_dets)
-
-        if tracked.tracker_id is None or len(tracked) == 0:
-            continue
-
-        # Map each tracked output back to a source Detection by IoU.
-        for k in range(len(tracked)):
-            tid = int(tracked.tracker_id[k])
-            tx1, ty1, tx2, ty2 = (float(v) for v in tracked.xyxy[k])
-            # Find the source detection with best IoU (typically a perfect match
-            # since ByteTrack keeps the input box, just labels it).
-            best, best_iou = None, -1.0
-            for det in fd.persons:
-                iou = _iou((tx1, ty1, tx2, ty2),
-                          (det.x1, det.y1, det.x2, det.y2))
-                if iou > best_iou:
-                    best, best_iou = det, iou
-            if best is None:
+        persons = fd.persons
+        if persons:
+            xyxy = np.array([[p.x1, p.y1, p.x2, p.y2] for p in persons], dtype=np.float64)
+            scores = np.array([p.score for p in persons], dtype=np.float64)
+        else:
+            # Advance the tracker even with no detections so lost-time is counted.
+            xyxy, scores = np.empty((0, 4)), np.empty(0)
+        ids = tracker.update(xyxy, scores)
+        for k, tid in enumerate(ids):
+            if tid < 0:
                 continue
-            items_by_id.setdefault(tid, []).append(
+            items_by_id.setdefault(int(tid), []).append(
                 TrackedDetection(
-                    scene_idx=scene_idx,
-                    tracklet_id=tid,
-                    frame_idx=fd.frame_idx,
-                    detection=best,
+                    scene_idx=scene_idx, tracklet_id=int(tid),
+                    frame_idx=fd.frame_idx, detection=persons[k],
                 )
             )
 
@@ -127,21 +109,6 @@ def track_scene(
         items.sort(key=lambda x: x.frame_idx)
         if len(items) < config.min_tracklet_len:
             continue
-        tracklets.append(
-            Tracklet(scene_idx=scene_idx, tracklet_id=tid, items=tuple(items))
-        )
+        tracklets.append(Tracklet(scene_idx=scene_idx, tracklet_id=tid, items=tuple(items)))
     tracklets.sort(key=lambda t: (t.start_frame, t.tracklet_id))
     return tracklets
-
-
-def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
-    inter = iw * ih
-    a_area = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    b_area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    union = a_area + b_area - inter
-    return inter / union if union > 0 else 0.0

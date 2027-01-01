@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import threading
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
 import numpy as np
 from PIL import Image
+
+logger = logging.getLogger(__name__)
+
+_PERSON_REPO_ID = "deepghs/anime_person_detection"
+_PERSON_IOU = 0.5  # imgutils.detect.detect_person default; kept identical on purpose
+DEFAULT_DETECT_BATCH = 16
 
 
 class DetectionKind(str, Enum):
@@ -44,6 +53,113 @@ class FrameDetections:
     frame_idx: int
     persons: tuple[Detection, ...]
     faces: tuple[Detection, ...]
+
+
+def detect_batch_size() -> int:
+    """Frames per YOLO forward pass (``NEME_DETECT_BATCH``, default 16, 1 = v4 behaviour).
+
+    1 keeps the original one-frame-at-a-time imgutils call. Values above 1 use
+    :func:`_person_batch`, which shares ONE ONNX session across all detect threads.
+    """
+    try:
+        v = int(os.environ.get("NEME_DETECT_BATCH", str(DEFAULT_DETECT_BATCH)))
+    except ValueError:
+        v = DEFAULT_DETECT_BATCH
+    return max(1, min(v, 64))
+
+
+class _SharedYolo:
+    __slots__ = ("model", "max_infer_size", "labels", "lock", "model_type", "dynamic_batch")
+
+    def __init__(self, model, max_infer_size, labels, lock, model_type, dynamic_batch):
+        self.model = model
+        self.max_infer_size = max_infer_size
+        self.labels = labels
+        self.lock = lock
+        self.model_type = model_type
+        self.dynamic_batch = dynamic_batch
+
+
+_SHARED_LOCK = threading.Lock()
+_SHARED: dict[tuple[str, str], _SharedYolo] = {}
+_BATCH_BROKEN = False  # set once if the imgutils internals we rely on are missing
+
+
+def release_shared_sessions() -> None:
+    """Drop the shared YOLO sessions (called together with the imgutils cache clears)."""
+    with _SHARED_LOCK:
+        _SHARED.clear()
+
+
+def _get_shared(repo_id: str, model_name: str) -> _SharedYolo:
+    key = (repo_id, model_name)
+    with _SHARED_LOCK:
+        got = _SHARED.get(key)
+        if got is not None:
+            return got
+        from imgutils.generic import yolo as _y
+
+        ym = _y._open_models_for_repo_id(repo_id)
+        model, max_infer_size, labels, lock = ym._open_model(model_name)
+        model_type = ym._get_model_type(model_name)
+        shape0 = model.get_inputs()[0].shape[0]
+        got = _SharedYolo(model, max_infer_size, labels, lock, model_type,
+                          dynamic_batch=not isinstance(shape0, int))
+        _SHARED[key] = got
+        return got
+
+
+def _person_batch(
+    frames: list[np.ndarray], *, level: str, version: str, conf_threshold: float,
+) -> list[list[tuple[tuple[int, int, int, int], str, float]]]:
+    """Batched equivalent of ``imgutils.detect.detect_person`` for many frames.
+
+    Same preprocessing (PIL resize to the model size, ``rgb_encode``), same
+    post-processing (imgutils' own NMS), same thresholds; only the ONNX call is
+    made once for a stack of frames. ``imgutils`` opens one session PER THREAD
+    (its cache key contains the thread id); this uses one shared session.
+    """
+    from imgutils.data import rgb_encode
+    from imgutils.generic import yolo as _y
+
+    sh = _get_shared(_PERSON_REPO_ID, f"person_detect_{version}_{level}")
+    prepared = []
+    for fr in frames:
+        img = Image.fromarray(fr if fr.dtype == np.uint8 else fr.astype(np.uint8), mode="RGB")
+        new_img, old_size, new_size = _y._image_preprocess(img, sh.max_infer_size)
+        prepared.append((rgb_encode(new_img), old_size, new_size))
+
+    def run(datas: list[np.ndarray]) -> np.ndarray:
+        from neme_anima._winenv import batch_bucket
+
+        batch = np.zeros(
+            (batch_bucket(len(datas), detect_batch_size()), *datas[0].shape), dtype=np.float32)
+        for i, d in enumerate(datas):
+            batch[i] = d
+        with sh.lock:
+            (out,) = sh.model.run(["output0"], {"images": batch})
+        return out
+
+    outputs: list[np.ndarray] = []
+    if sh.dynamic_batch and len(prepared) > 1:
+        try:
+            out = run([p[0] for p in prepared])
+            outputs = [out[i] for i in range(len(prepared))]
+        except Exception as exc:  # noqa: BLE001 - e.g. a model that only accepts batch=1
+            logger.warning("batched YOLO call failed (%s: %s); using one frame per call",
+                           type(exc).__name__, exc)
+            sh.dynamic_batch = False
+    if not outputs:
+        outputs = [run([p[0]])[0] for p in prepared]
+
+    post = _y._rtdetr_postprocess if sh.model_type == "rtdetr" else _y._yolo_postprocess
+    if sh.model_type not in ("yolo", "rtdetr"):
+        raise ValueError(f"Unknown object detection model type - {sh.model_type!r}.")
+    return [
+        post(output=o, conf_threshold=conf_threshold, iou_threshold=_PERSON_IOU,
+             old_size=old, new_size=new, labels=sh.labels)
+        for o, (_, old, new) in zip(outputs, prepared, strict=True)
+    ]
 
 
 class Detector:
@@ -123,6 +239,48 @@ class Detector:
             persons=self.detect_persons(frame_rgb),
             faces=self.detect_faces(frame_rgb) if with_faces else (),
         )
+
+    def detect_persons_batch(self, frames_rgb: list[np.ndarray]) -> list[tuple[Detection, ...]]:
+        """Persons for many frames, in input order (batched when ``NEME_DETECT_BATCH`` > 1)."""
+        global _BATCH_BROKEN
+        size = detect_batch_size()
+        if size <= 1 or _BATCH_BROKEN or not frames_rgb:
+            return [self.detect_persons(f) for f in frames_rgb]
+        out: list[tuple[Detection, ...]] = []
+        for i in range(0, len(frames_rgb), size):
+            part = frames_rgb[i:i + size]
+            try:
+                raw_list = _person_batch(
+                    part, level=self.person_level, version=self.person_version,
+                    conf_threshold=self.person_score_min,
+                )
+            except (ImportError, AttributeError, TypeError, KeyError) as exc:
+                logger.warning("batched person detection unavailable (%s: %s); "
+                               "falling back to one frame per call", type(exc).__name__, exc)
+                _BATCH_BROKEN = True
+                out.extend(self.detect_persons(f) for f in part)
+                continue
+            for raw in raw_list:
+                out.append(tuple(
+                    Detection(kind=DetectionKind.PERSON,
+                              x1=int(b[0]), y1=int(b[1]), x2=int(b[2]), y2=int(b[3]),
+                              label=label, score=float(score))
+                    for (b, label, score) in raw
+                ))
+        return out
+
+    def detect_frames(
+        self, items: list[tuple[int, np.ndarray]], *, with_faces: bool = True,
+    ) -> list[FrameDetections]:
+        """``detect_frame`` for ``(frame_idx, frame_rgb)`` items; same results, fewer GPU calls."""
+        persons = self.detect_persons_batch([f for _, f in items])
+        return [
+            FrameDetections(
+                frame_idx=fi, persons=p,
+                faces=self.detect_faces(fr) if with_faces else (),
+            )
+            for (fi, fr), p in zip(items, persons, strict=True)
+        ]
 
 
 def assign_face_to_person(

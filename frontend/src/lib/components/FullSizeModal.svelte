@@ -8,6 +8,9 @@
   import TagEditorPanel from "./TagEditorPanel.svelte";
   import DescriptionEditorPanel from "./DescriptionEditorPanel.svelte";
   import DiscardChangesDialog from "./DiscardChangesDialog.svelte";
+  import FullFrameModal from "./FullFrameModal.svelte";
+
+  let fullFrameOpen = $state(false);
 
   type Props = {
     /** Ordered list of frame filenames in the active view, used for ←/→ nav. */
@@ -502,6 +505,12 @@
   <aside
     class="w-96 shrink-0 h-full bg-ink-900 border border-ink-700 rounded-lg flex flex-col gap-4 p-4 overflow-y-auto"
   >
+    <button
+      type="button"
+      class="self-start px-2 py-1 rounded bg-ink-800 hover:bg-ink-700 text-xs text-slate-200"
+      title="Show the whole source frame this crop was cut from"
+      onclick={() => (fullFrameOpen = true)}
+    >Full frame</button>
     <TagEditorPanel
       {filename}
       ondirty={(d) => (tagsDirty = d)}
@@ -511,6 +520,14 @@
     <DescriptionEditorPanel {filename} ondirty={(d) => (descDirty = d)} />
   </aside>
 </div>
+
+{#if fullFrameOpen && projectsStore.active}
+  <FullFrameModal
+    slug={projectsStore.active.slug}
+    {filename}
+    onclose={() => (fullFrameOpen = false)}
+  />
+{/if}
 
 {#if pendingExit}
   <DiscardChangesDialog

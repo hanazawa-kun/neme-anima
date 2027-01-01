@@ -158,14 +158,17 @@
   // filename). `cropVersion` busts the browser cache after a re-crop, which
   // overwrites `<name>_crop.png` at the same URL.
   let imageUrl = $derived.by(() => {
-    const proj = projectsStore.active;
-    if (!proj) return "";
+    // The slug the items were loaded for, never the (possibly newer) active project.
+    const slug = framesStore.itemsSlug ?? projectsStore.active?.slug;
+    if (!slug) return "";
+    // Grid shows a small cached JPEG; the full PNG is only loaded by the
+    // full-size modal. `v` busts the browser cache after a re-crop.
     if (frame.has_crop) {
       const v = framesStore.cropVersion(frame.filename);
-      const base = api.frameImageUrl(proj.slug, frame.filename + api.CROP_SUFFIX);
-      return v > 0 ? `${base}?v=${v}` : base;
+      const base = api.frameThumbUrl(slug, frame.filename + api.CROP_SUFFIX);
+      return v > 0 ? `${base}&v=${v}` : base;
     }
-    return api.frameImageUrl(proj.slug, frame.filename);
+    return api.frameThumbUrl(slug, frame.filename);
   });
 
   // Dedupe defensively — the server normalizes on write, but pre-existing
@@ -251,7 +254,7 @@
          mouse button a beat too long on a thumb would otherwise start dragging
          a ghost of the image, which feels like an accidental move and can
          swallow the intended click. There's no drag-to-reorder feature here. -->
-    <img src={imageUrl} alt="" draggable="false" class="w-full h-full select-none {viewStore.fitContain ? 'object-contain bg-black' : 'object-cover'}" loading="lazy" />
+    <img src={imageUrl} alt="" draggable="false" class="w-full h-full select-none {viewStore.fitContain ? 'object-contain bg-black' : 'object-cover'}" loading="lazy" decoding="async" onerror={(e) => { const i = e.currentTarget as HTMLImageElement; i.style.opacity = "0.2"; i.title = "thumbnail failed to load (see server log)"; }} />
 
     {#if selected}
       <!-- Inset border overlay drawn on top of the image, with a faint tint

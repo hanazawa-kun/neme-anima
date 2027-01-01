@@ -83,3 +83,75 @@ def test_track_tracklet_ids_independent_across_scenes():
     keys_a = {(t.scene_idx, t.tracklet_id) for t in a}
     keys_b = {(t.scene_idx, t.tracklet_id) for t in b}
     assert keys_a.isdisjoint(keys_b)  # composite key always differs
+
+
+def test_track_scene_does_not_import_supervision():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; from neme_anima import track, bytetrack; "
+        "sys.exit(1 if 'supervision' in sys.modules else 0)"
+    )
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def test_track_scene_emits_no_warnings():
+    import warnings
+
+    cfg = TrackConfig(min_tracklet_len=3, frame_rate=6.0)
+    frames = [_frame(i, [_person(100 + 4 * i, 200)]) for i in range(12)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert track_scene(0, frames, cfg)
+
+
+def test_each_detection_keeps_its_own_box():
+    """Ids come from the association itself: the item holds the exact input Detection."""
+    cfg = TrackConfig(min_tracklet_len=2, frame_rate=6.0)
+    frames = [_frame(i, [_person(100 + 3 * i, 200), _person(900 - 3 * i, 200)]) for i in range(10)]
+    for t in track_scene(0, frames, cfg):
+        src = {f.frame_idx: f.persons for f in frames}
+        assert all(it.detection in src[it.frame_idx] for it in t.items)
+
+
+# ----------------------------------------------------------- Fase 2: fps efektif
+
+
+def test_effective_fps_divides_by_stride(monkeypatch):
+    from neme_anima.track import effective_track_fps
+
+    monkeypatch.delenv("NEME_TRACK_LEGACY_FPS", raising=False)
+    assert effective_track_fps(24.0, 4) == 6.0
+    assert abs(effective_track_fps(23.976, 4) - 5.994) < 1e-9
+    assert effective_track_fps(30.0, 1) == 30.0
+    assert effective_track_fps(24.0, 0) == 24.0  # stride is clamped to >= 1
+    assert effective_track_fps(0.0, 4) == 30.0  # unknown fps
+
+
+def test_legacy_fps_switch_restores_v4(monkeypatch):
+    from neme_anima.track import effective_track_fps
+
+    monkeypatch.setenv("NEME_TRACK_LEGACY_FPS", "1")
+    assert effective_track_fps(23.976, 4) == 24.0
+    monkeypatch.setenv("NEME_TRACK_LEGACY_FPS", "0")
+    assert abs(effective_track_fps(23.976, 4) - 5.994) < 1e-9
+
+
+def _gap_frames(gap_steps: int):
+    frames = [_frame(i, [_person(100 + 2 * i, 200)]) for i in range(6)]
+    frames += [_frame(6 + k, []) for k in range(gap_steps)]
+    frames += [_frame(6 + gap_steps + i, [_person(100 + 2 * (6 + gap_steps + i), 200)])
+               for i in range(6)]
+    return frames
+
+
+def test_lost_buffer_depends_on_effective_fps():
+    """A 12-step gap rejoins when the buffer is v4-sized (24 steps) but splits
+    at the corrected rate (5 steps) -- the Fase 2 behaviour change."""
+    legacy = TrackConfig(min_tracklet_len=3, frame_rate=24.0)
+    fixed = TrackConfig(min_tracklet_len=3, frame_rate=5.994)
+    assert len(track_scene(0, _gap_frames(12), legacy)) == 1
+    assert len(track_scene(0, _gap_frames(12), fixed)) == 2
+    # a short gap (3 steps) still rejoins at the corrected rate
+    assert len(track_scene(0, _gap_frames(3), fixed)) == 1

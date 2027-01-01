@@ -1,10 +1,10 @@
 import type {
-  CharacterCopyReport, CharacterView, ConvertMode, ConvertStatus,
+  CharacterCopyReport, CharacterView, ClusterDetail, ClusterInfo, ClusterList, ClusterPage,
+  ConvertMode, ConvertStatus, DetectionDetail, DetectionPage, DetectionStatus,
+  DetectionsSummary, TrackletRef,
   CoreTagsReport, FrameRecord, FramesPage, LLMConfig,
   ProjectListEntry, ProjectView, QueueItem, Segment,
-  TagReview, TagReviewItem, TrainingConfig, TrainingConfigResponse,
-  TrainingStatus, TrainingRun, TrainingCheckpoint, TrainingDatasetPreview,
-  TrainingPathCheck, TrainingLogResponse, TrainingSamplesResponse, TrainingTomlPreview, WipePreview,
+  TagReview, TagReviewItem, WipePreview,
 } from "./types";
 
 /** Server-side sentinel for the Frames-tab "unsorted" filter. Mirrors the
@@ -189,6 +189,22 @@ export const extractSource = (slug: string, idx: number) =>
     { method: "POST" },
   );
 
+export type ProcessAllMode = "pending" | "extract" | "rerun";
+
+export const processAllSources = (slug: string, mode: ProcessAllMode, dryRun: boolean) =>
+  request<{
+    selected: number[];
+    skipped: { source_idx: number; reason: string }[];
+    kept_to_wipe: number;
+    no_refs: number;
+    auto_delete_rejected: boolean;
+    pause_before_tag: boolean;
+    jobs: { job_id: string; source_idx: number; kind: "extract" | "rerun" }[];
+  }>(`/api/projects/${encodeURIComponent(slug)}/sources/process-all`, {
+    method: "POST",
+    body: JSON.stringify({ mode, dry_run: dryRun }),
+  });
+
 export const rerunSource = (slug: string, idx: number) =>
   request<{ job_id: string }>(
     `/api/projects/${encodeURIComponent(slug)}/sources/${idx}/rerun`,
@@ -213,9 +229,17 @@ export const addRefs = (slug: string, paths: string[], characterSlug?: string) =
   });
 };
 
-export const refImageUrl = (slug: string, refPath: string): string => {
-  const name = refPath.split("/").pop() ?? refPath;
-  return `/api/projects/${encodeURIComponent(slug)}/refs/${encodeURIComponent(name)}/image`;
+/** Last path component of a POSIX *or* Windows path ("C:\\a\\b.png" -> "b.png").
+ *  The server stores absolute native paths, so on Windows they contain
+ *  backslashes; splitting on "/" alone left the whole path in the URL. */
+export const basename = (p: string): string => {
+  const parts = p.split(/[\\/]/).filter((x) => x.length > 0);
+  return parts.length ? parts[parts.length - 1] : p;
+};
+
+export const refImageUrl = (slug: string, refPath: string, size = 0): string => {
+  const base = `/api/projects/${encodeURIComponent(slug)}/refs/${encodeURIComponent(basename(refPath))}/image`;
+  return size > 0 ? `${base}?size=${size}` : base;
 };
 
 export const uploadRefs = async (
@@ -233,7 +257,7 @@ export const uploadRefs = async (
     try { detail = await resp.json(); } catch { /* body not JSON */ }
     throw new ApiError(resp.status, detail);
   }
-  return resp.json() as Promise<{ added: string[]; skipped: string[] }>;
+  return resp.json() as Promise<{ added: string[]; skipped: string[]; errors?: { path: string; reason: string }[] }>;
 };
 
 // ---- characters ----
@@ -260,7 +284,6 @@ export const updateCharacter = (
     core_tags?: string[];
     core_tags_freq_threshold?: number;
     core_tags_enabled?: boolean;
-    multiply?: number;
   },
 ) =>
   request<CharacterView>(
@@ -437,18 +460,19 @@ export const bulkRetagLLM = (slug: string, filenames: string[]) =>
     { method: "POST", body: JSON.stringify({ filenames }) },
   );
 
-/** Zip selected frames (cropped image + sidecar, same base name) for download. */
-export const bulkExportFrames = async (slug: string, filenames: string[]): Promise<Blob> => {
-  const resp = await fetch(
-    `/api/projects/${encodeURIComponent(slug)}/frames/bulk-export`,
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filenames }) },
+/** Build the export zip on the server, return a URL the browser can download
+ *  natively (streams to disk; no in-memory Blob). */
+export const prepareFrameExport = async (
+  slug: string, filenames: string[],
+): Promise<{ url: string; count: number; missing: string[]; size: number }> => {
+  const r = await request<{ token: string; count: number; missing: string[]; size: number }>(
+    `/api/projects/${encodeURIComponent(slug)}/frames/export-prepare`,
+    { method: "POST", body: JSON.stringify({ filenames }) },
   );
-  if (!resp.ok) {
-    let detail: unknown = null;
-    try { detail = await resp.json(); } catch { /* body not JSON */ }
-    throw new ApiError(resp.status, detail);
-  }
-  return resp.blob();
+  return {
+    url: `/api/projects/${encodeURIComponent(slug)}/exports/${encodeURIComponent(r.token)}`,
+    count: r.count, missing: r.missing, size: r.size,
+  };
 };
 
 /** Ask the LLM to review one frame's tags against its (cropped) image. */
@@ -468,6 +492,10 @@ export const discoverLLMModels = (endpoint: string, apiKey: string = "") =>
 
 export const frameImageUrl = (slug: string, filename: string) =>
   `/api/projects/${encodeURIComponent(slug)}/frames/${encodeURIComponent(filename)}/image`;
+
+/** Small cached JPEG for grids (full-size PNGs are ~1.5 MB each). */
+export const frameThumbUrl = (slug: string, filename: string, size = 320) =>
+  `/api/projects/${encodeURIComponent(slug)}/frames/${encodeURIComponent(filename)}/thumb?size=${size}`;
 
 export const cropFrame = (
   slug: string, filename: string,
@@ -525,101 +553,138 @@ export const cancelJob = (jobId: string) =>
 export const resumeJob = (jobId: string) =>
   request<void>(`/api/queue/${encodeURIComponent(jobId)}/resume`, { method: "POST" });
 
-// ---- training ----
 
-export const getTrainingConfig = (slug: string) =>
-  request<TrainingConfigResponse>(
-    `/api/projects/${encodeURIComponent(slug)}/training/config`,
-  );
 
-export const patchTrainingConfig = (
-  slug: string, body: Partial<TrainingConfig>,
-) => request<TrainingConfigResponse>(
-  `/api/projects/${encodeURIComponent(slug)}/training/config`,
-  { method: "PATCH", body: JSON.stringify(body) },
-);
+// ---- Fase 6: detections (categories + full frame) ----
 
-export const checkTrainingPath = (
-  slug: string, path: string, expect: "any" | "file" | "dir" = "any",
-) => request<TrainingPathCheck>(
-  `/api/projects/${encodeURIComponent(slug)}/training/check-path`,
-  { method: "POST", body: JSON.stringify({ path, expect }) },
-);
+const base = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`;
 
-export const getTrainingStatus = (slug: string) =>
-  request<TrainingStatus>(
-    `/api/projects/${encodeURIComponent(slug)}/training/status`,
-  );
+/** Readable text for an ApiError: FastAPI nests the message under `detail`, and the
+ *  merge/move 409 nests it once more with a `conflicts` count. */
+export function apiMessage(e: unknown): string {
+  if (!(e instanceof ApiError)) return String(e);
+  const d = (e.detail as { detail?: unknown } | null)?.detail;
+  if (typeof d === "string") return d;
+  if (d && typeof d === "object" && "message" in d) return String((d as { message: unknown }).message);
+  return e.message;
+}
 
-export const getTrainingLog = (slug: string, tail = 1000) =>
-  request<TrainingLogResponse>(
-    `/api/projects/${encodeURIComponent(slug)}/training/log?tail=${tail}`,
-  );
+/** Number of co-occurring tracklet pairs when a merge/move was refused with 409, else 0. */
+export function conflictCount(e: unknown): number {
+  if (!(e instanceof ApiError) || e.status !== 409) return 0;
+  const d = (e.detail as { detail?: { conflicts?: number } } | null)?.detail;
+  return typeof d === "object" && d !== null ? (d.conflicts ?? 0) : 0;
+}
 
-export const startTraining = (
+export const detectionsSummary = (slug: string) =>
+  request<DetectionsSummary>(`${base(slug)}/detections/summary`);
+
+export const listDetections = (
   slug: string,
-  body: { resume_from_checkpoint?: string; run_dir_name?: string } = {},
-) => request<TrainingStatus>(
-  `/api/projects/${encodeURIComponent(slug)}/training/start`,
-  { method: "POST", body: JSON.stringify(body) },
-);
-
-export const stopTraining = (slug: string) =>
-  request<TrainingStatus>(
-    `/api/projects/${encodeURIComponent(slug)}/training/stop`,
-    { method: "POST" },
-  );
-
-export const resumeTraining = (
-  slug: string,
-  body: { resume_from_checkpoint?: string; run_dir_name?: string } = {},
-) => request<TrainingStatus>(
-  `/api/projects/${encodeURIComponent(slug)}/training/resume`,
-  { method: "POST", body: JSON.stringify(body) },
-);
-
-export const listTrainingRuns = (slug: string) =>
-  request<{ runs: TrainingRun[] }>(
-    `/api/projects/${encodeURIComponent(slug)}/training/runs`,
-  );
-
-export const listTrainingCheckpoints = (slug: string, runName: string) =>
-  request<{ run_name: string; run_dir: string; checkpoints: TrainingCheckpoint[] }>(
-    `/api/projects/${encodeURIComponent(slug)}/training/runs/${encodeURIComponent(runName)}/checkpoints`,
-  );
-
-export const deleteTrainingCheckpoint = (
-  slug: string, runName: string, ckptName: string, subdir: string = "",
+  opts: {
+    status: DetectionStatus;
+    video?: string;
+    order?: "name" | "sharpness_asc" | "sharpness_desc" | "frame";
+    offset?: number;
+    limit?: number;
+  },
 ) => {
-  const url = `/api/projects/${encodeURIComponent(slug)}/training/runs/${encodeURIComponent(runName)}/checkpoints/${encodeURIComponent(ckptName)}`;
-  const qs = subdir ? `?subdir=${encodeURIComponent(subdir)}` : "";
-  return request<void>(url + qs, { method: "DELETE" });
+  const q = new URLSearchParams({ status: opts.status });
+  if (opts.video) q.set("video", opts.video);
+  if (opts.order) q.set("order", opts.order);
+  if (opts.offset !== undefined) q.set("offset", String(opts.offset));
+  if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+  return request<DetectionPage>(`${base(slug)}/detections?${q}`);
 };
 
-export const exportCheckpointUrl = (
-  slug: string, runName: string, ckptName: string, subdir: string = "",
-) => {
-  const url = `/api/projects/${encodeURIComponent(slug)}/training/runs/${encodeURIComponent(runName)}/checkpoints/${encodeURIComponent(ckptName)}/export`;
-  return subdir ? `${url}?subdir=${encodeURIComponent(subdir)}` : url;
-};
+export const getDetection = (slug: string, filename: string) =>
+  request<DetectionDetail>(`${base(slug)}/detections/${encodeURIComponent(filename)}`);
 
-export const deleteTrainingRun = (slug: string, runName: string) =>
-  request<void>(
-    `/api/projects/${encodeURIComponent(slug)}/training/runs/${encodeURIComponent(runName)}`,
-    { method: "DELETE" },
+export const detectionThumbUrl = (slug: string, filename: string, size = 256) =>
+  `${base(slug)}/detections/${encodeURIComponent(filename)}/thumb?size=${size}`;
+
+export const detectionImageUrl = (slug: string, filename: string) =>
+  `${base(slug)}/detections/${encodeURIComponent(filename)}/image`;
+
+/** The whole source frame the crop was cut from. */
+export const fullFrameUrl = (slug: string, filename: string) =>
+  `${base(slug)}/detections/${encodeURIComponent(filename)}/full-frame`;
+
+export const bulkDeleteDetections = (slug: string, filenames: string[]) =>
+  request<{ deleted: number; refused: string[]; unknown: string[] }>(
+    `${base(slug)}/detections/bulk-delete`,
+    { method: "POST", body: JSON.stringify({ filenames }) },
   );
 
-export const listTrainingSamples = (slug: string, runName: string) =>
-  request<TrainingSamplesResponse>(
-    `/api/projects/${encodeURIComponent(slug)}/training/runs/${encodeURIComponent(runName)}/samples`,
+export const deleteAllLowQuality = (slug: string) =>
+  request<{ deleted: number }>(`${base(slug)}/detections/low-quality`, { method: "DELETE" });
+
+export const indexStatus = (slug: string) =>
+  request<{ state: "ok" | "stale" | "missing"; problems: string[]; cluster_problems: string[] }>(
+    `${base(slug)}/detections/index`,
   );
 
-export const getTrainingDatasetPreview = (slug: string) =>
-  request<TrainingDatasetPreview>(
-    `/api/projects/${encodeURIComponent(slug)}/training/dataset-preview`,
+export const rebuildIndex = (slug: string) =>
+  request<{ episodes: number; problems: string[] }>(
+    `${base(slug)}/detections/index/rebuild`, { method: "POST" },
   );
 
-export const getTrainingTomlPreview = (slug: string) =>
-  request<TrainingTomlPreview>(
-    `/api/projects/${encodeURIComponent(slug)}/training/run-toml-preview`,
+// ---- Fase 6: clusters (stored in SQLite) ----
+
+export const listClusters = (slug: string) => request<ClusterList>(`${base(slug)}/clusters`);
+
+export const getCluster = (slug: string, id: string, offset = 0, limit = 400) =>
+  request<ClusterDetail>(
+    `${base(slug)}/clusters/${encodeURIComponent(id)}?offset=${offset}&limit=${limit}`,
+  );
+
+export const listUnclustered = (slug: string, offset = 0, limit = 400) =>
+  request<ClusterPage>(`${base(slug)}/clusters/unclustered?offset=${offset}&limit=${limit}`);
+
+export const renameCluster = (slug: string, id: string, name: string) =>
+  request<ClusterInfo>(`${base(slug)}/clusters/${encodeURIComponent(id)}`, {
+    method: "PATCH", body: JSON.stringify({ name }),
+  });
+
+/** `ids[0]` survives. A 409 with `conflictCount(e) > 0` means two of the clusters share a frame;
+ *  resend with `force: true` after the person confirms. */
+export const mergeClusters = (
+  slug: string, ids: string[], opts: { name?: string; force?: boolean } = {},
+) =>
+  request<ClusterInfo>(`${base(slug)}/clusters/merge`, {
+    method: "POST", body: JSON.stringify({ ids, name: opts.name, force: opts.force ?? false }),
+  });
+
+export const moveTracklets = (
+  slug: string, tracklets: TrackletRef[],
+  dest: { to?: string; newName?: string; force?: boolean },
+) =>
+  request<ClusterInfo>(`${base(slug)}/clusters/move`, {
+    method: "POST",
+    body: JSON.stringify({
+      tracklets, to: dest.to, new_name: dest.newName, force: dest.force ?? false,
+    }),
+  });
+
+export const assignTracklets = (
+  slug: string, tracklets: TrackletRef[], dest: { to?: string; newName?: string },
+) =>
+  request<ClusterInfo>(`${base(slug)}/clusters/assign`, {
+    method: "POST",
+    body: JSON.stringify({ tracklets, to: dest.to, new_name: dest.newName }),
+  });
+
+export const dissolveCluster = (slug: string, id: string) =>
+  request<{ released: number }>(`${base(slug)}/clusters/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+
+export const undoClusters = (slug: string) =>
+  request<{ label: string; clusters: number; dropped: number }>(
+    `${base(slug)}/clusters/undo`, { method: "POST" },
+  );
+
+export const syncClusterFiles = (slug: string) =>
+  request<{ enabled: boolean; added: number; removed: number; missing: number }>(
+    `${base(slug)}/clusters/sync-files`, { method: "POST" },
   );

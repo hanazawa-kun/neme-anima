@@ -62,7 +62,7 @@ def test_state_current_when_thresholds_match(tmp_path: Path):
     project = Project.create(tmp_path / "p", name="x")
     _make_parquet(project, "ep01")
     t = Thresholds()
-    stamp_meta(project, "ep01", t)
+    stamp_meta(project, "ep01", t, decoder="opencv")
     state = cache_state(
         project=project, video_stem="ep01", current_thresholds=t,
     )
@@ -74,7 +74,7 @@ def test_state_stale_after_scene_threshold_change(tmp_path: Path):
     would silently reuse the OLD scenes/tracklets."""
     project = Project.create(tmp_path / "p", name="x")
     _make_parquet(project, "ep01")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     later = Thresholds()
     later.scene.threshold = 33.0  # was 27.0
     assert cache_state(
@@ -87,7 +87,7 @@ def test_state_stale_after_detect_stride_change(tmp_path: Path):
     the cache. A change must be flagged stale."""
     project = Project.create(tmp_path / "p", name="x")
     _make_parquet(project, "ep01")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     later = Thresholds()
     later.detect.frame_stride = 8  # was 4
     assert cache_state(
@@ -98,7 +98,7 @@ def test_state_stale_after_detect_stride_change(tmp_path: Path):
 def test_state_stale_after_track_threshold_change(tmp_path: Path):
     project = Project.create(tmp_path / "p", name="x")
     _make_parquet(project, "ep01")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     later = Thresholds()
     later.track.match_thresh = 0.6  # was 0.8
     assert cache_state(
@@ -112,7 +112,7 @@ def test_state_remains_current_after_identify_change(tmp_path: Path):
     the UI doesn't push the user toward a re-scan they don't need."""
     project = Project.create(tmp_path / "p", name="x")
     _make_parquet(project, "ep01")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     later = Thresholds()
     later.identify.body_max_distance_loose = 0.30  # was 0.20
     assert cache_state(
@@ -124,7 +124,7 @@ def test_state_remains_current_after_tag_change(tmp_path: Path):
     """Same idea: tag thresholds run after the cached stages."""
     project = Project.create(tmp_path / "p", name="x")
     _make_parquet(project, "ep01")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     later = Thresholds()
     later.tag.general_threshold = 0.5  # was 0.35
     assert cache_state(
@@ -137,7 +137,7 @@ def test_state_remains_current_after_dedup_threshold_change(tmp_path: Path):
     re-scan. (Dedup is always on; the only knob is the threshold.)"""
     project = Project.create(tmp_path / "p", name="x")
     _make_parquet(project, "ep01")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     later = Thresholds()
     later.dedup.distance_threshold = 0.07
     assert cache_state(
@@ -188,7 +188,7 @@ def test_cache_state_for_source_indexes_by_position(tmp_path: Path):
     project.add_source(vid_a)
     project.add_source(vid_b)
     _make_parquet(project, "ep01")
-    stamp_meta(project, "ep01", Thresholds())
+    stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     # Source 0 has fresh cache; source 1 has none.
     t = Thresholds()
     assert cache_state_for_source(project, 0, t) == "current"
@@ -204,14 +204,14 @@ def test_stamp_writes_meta_atomically(tmp_path: Path):
     the tmp sentinel doesn't survive."""
     project = Project.create(tmp_path / "p", name="x")
     project.cache_dir_for("ep01").mkdir(parents=True, exist_ok=True)
-    target = stamp_meta(project, "ep01", Thresholds())
+    target = stamp_meta(project, "ep01", Thresholds(), decoder="opencv")
     assert target.is_file()
     tmp = target.with_suffix(".json.tmp")
     assert not tmp.exists()
     # Round-trips: parsed meta matches a freshly-built one for the same
     # thresholds (modulo timestamps, which the matches() check ignores).
     raw = json.loads(target.read_text(encoding="utf-8"))
-    assert raw["version"] == 1
+    assert raw["version"] == 3
     assert "scene" in raw and "detect" in raw and "track" in raw
 
 
@@ -229,7 +229,7 @@ def test_segments_survive_json_round_trip(tmp_path: Path):
     project.sources[0].segments = [Segment(start_seconds=1.0, end_seconds=2.5)]
     _make_parquet(project, "ep01")
     t = Thresholds()
-    stamp_meta(project, "ep01", t)
+    stamp_meta(project, "ep01", t, decoder="opencv")
     assert cache_state(
         project=project, video_stem="ep01", current_thresholds=t,
     ) == "current"

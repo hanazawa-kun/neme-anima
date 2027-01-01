@@ -41,6 +41,16 @@ class ProjectsStore {
     return created;
   }
 
+  /** Open a project folder that already exists on disk (e.g. after moving it, or one made by
+   *  the CLI) and add it to the list. */
+  async register(folder: string) {
+    const opened = await api.registerProject(folder);
+    this.active = opened;
+    this._syncActiveCharacter();
+    await this.refresh();
+    return opened;
+  }
+
   clearActive() {
     this.active = null;
   }

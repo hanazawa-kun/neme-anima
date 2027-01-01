@@ -10,12 +10,82 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import shutil
+import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
+from neme_anima.fsutil import atomic_replace, safe_unlink
 from neme_anima.storage.project import Project
 
 logger = logging.getLogger(__name__)
+
+_IS_WINDOWS = sys.platform == "win32"
+
+# ffmpeg/ffprobe write UTF-8 (file names included). Without an explicit
+# encoding, ``text=True`` decodes with the Windows ANSI code page and either
+# mangles or raises on non-ASCII names; ``errors="replace"`` keeps a stray
+# byte from killing the reader.
+_TEXT_KW: dict[str, Any] = {"encoding": "utf-8", "errors": "replace"}
+# Don't flash a console window when the server was started without one.
+_PROC_KW: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW} if _IS_WINDOWS else {}
+)
+
+FFMPEG_MISSING_HELP = (
+    "ffmpeg/ffprobe not found. On Windows install it with "
+    "'winget install Gyan.FFmpeg' (then open a new terminal), or set "
+    "NEME_FFMPEG_DIR to the folder that contains ffmpeg.exe and ffprobe.exe."
+)
+
+
+def _windows_ffmpeg_dirs() -> list[Path]:
+    """Places a Windows user commonly ends up with ffmpeg that may not be on
+    PATH yet (a terminal opened before ``winget install`` has a stale PATH)."""
+    env = os.environ
+    local = env.get("LOCALAPPDATA", "")
+    home = Path.home()
+    dirs: list[Path] = []
+    if local:
+        dirs.append(Path(local) / "Microsoft" / "WinGet" / "Links")
+        pkgs = Path(local) / "Microsoft" / "WinGet" / "Packages"
+        if pkgs.is_dir():
+            dirs.extend(sorted(pkgs.glob("Gyan.FFmpeg*/ffmpeg-*/bin")))
+            dirs.extend(sorted(pkgs.glob("BtbN.FFmpeg*/ffmpeg-*/bin")))
+    dirs.append(home / "scoop" / "shims")
+    choco = env.get("ChocolateyInstall")
+    if choco:
+        dirs.append(Path(choco) / "bin")
+    dirs.append(Path(env.get("SystemDrive", "C:") + "\\") / "ffmpeg" / "bin")
+    for pf in (env.get("ProgramFiles"), env.get("ProgramFiles(x86)")):
+        if pf:
+            dirs.append(Path(pf) / "ffmpeg" / "bin")
+    return dirs
+
+
+def ffmpeg_exe(name: str = "ffmpeg") -> str | None:
+    """Absolute path of ``ffmpeg``/``ffprobe``, or ``None`` if not found.
+
+    Order: ``NEME_FFMPEG_DIR`` override, PATH, then (Windows only) the usual
+    winget/scoop/chocolatey install folders.
+    """
+    override = os.environ.get("NEME_FFMPEG_DIR")
+    if override:
+        found = shutil.which(name, path=override)
+        if found:
+            return found
+    found = shutil.which(name)
+    if found:
+        return found
+    if _IS_WINDOWS:
+        for d in _windows_ffmpeg_dirs():
+            found = shutil.which(name, path=str(d))
+            if found:
+                return found
+    return None
 
 
 def _extract_thumbnail(video_path: Path, dest: Path, *, max_side: int = 320) -> None:
@@ -29,17 +99,15 @@ def _extract_thumbnail(video_path: Path, dest: Path, *, max_side: int = 320) -> 
       * a single fast seek (`-ss` before `-i`) is essentially instant even on
         large files.
     """
-    import shutil as _shutil
-    import subprocess
 
-    if _shutil.which("ffmpeg") is None or _shutil.which("ffprobe") is None:
-        raise RuntimeError("ffmpeg/ffprobe not found on PATH")
+    if ffmpeg_exe("ffmpeg") is None or ffmpeg_exe("ffprobe") is None:
+        raise RuntimeError(FFMPEG_MISSING_HELP)
 
     duration = _probe_duration_seconds(video_path)
     seek = max(0.0, duration * 0.10) if duration > 10 else 0.0
 
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        (ffmpeg_exe("ffmpeg") or "ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
         "-ss", f"{seek:.3f}",
         "-i", str(video_path),
         "-frames:v", "1",
@@ -47,14 +115,14 @@ def _extract_thumbnail(video_path: Path, dest: Path, *, max_side: int = 320) -> 
         "-q:v", "4",
         str(dest),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    res = subprocess.run(cmd, capture_output=True, **_TEXT_KW, **_PROC_KW, timeout=30)
 
     # Some files don't honour the fast seek (e.g. very short clips, broken
     # indexes); retry from frame 0 if the first attempt produced nothing.
     if res.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         cmd_retry = cmd.copy()
         cmd_retry[cmd_retry.index("-ss") + 1] = "0"
-        res = subprocess.run(cmd_retry, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(cmd_retry, capture_output=True, **_TEXT_KW, **_PROC_KW, timeout=30)
 
     if res.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         stderr = (res.stderr or "").strip().splitlines()[-1:] or [""]
@@ -76,23 +144,21 @@ def _extract_frame_at(video_path: Path, dest: Path, t_seconds: float) -> None:
     Stubborn files (broken indexes, or ``t`` past the last keyframe) get a
     second pass with an output-side ``-ss``, which is slower but exact.
     """
-    import shutil as _shutil
-    import subprocess
 
-    if _shutil.which("ffmpeg") is None:
-        raise RuntimeError("ffmpeg not found on PATH")
+    if ffmpeg_exe("ffmpeg") is None:
+        raise RuntimeError(FFMPEG_MISSING_HELP)
 
     t = max(0.0, float(t_seconds))
 
     def _run(input_seek: bool) -> subprocess.CompletedProcess:
         seek = ["-ss", f"{t:.3f}"]
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+        cmd = [(ffmpeg_exe("ffmpeg") or "ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
         if input_seek:
             cmd += [*seek, "-i", str(video_path)]
         else:
             cmd += ["-i", str(video_path), *seek]
         cmd += ["-frames:v", "1", str(dest)]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        return subprocess.run(cmd, capture_output=True, **_TEXT_KW, **_PROC_KW, timeout=60)
 
     res = _run(input_seek=True)
     if res.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
@@ -136,18 +202,16 @@ def _extract_frame_by_index(
     t_seconds: float | None = None,
 ) -> None:
     """Grab a single decoded video frame by zero-based frame index."""
-    import shutil as _shutil
-    import subprocess
 
-    if _shutil.which("ffmpeg") is None:
-        raise RuntimeError("ffmpeg not found on PATH")
+    if ffmpeg_exe("ffmpeg") is None:
+        raise RuntimeError(FFMPEG_MISSING_HELP)
     if frame_idx < 0:
         raise ValueError("frame_idx must be non-negative")
 
     seek_seconds, local_frame_idx = _frame_index_seek_plan(
         frame_idx, fps=fps, t_seconds=t_seconds,
     )
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    cmd = [(ffmpeg_exe("ffmpeg") or "ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
     if seek_seconds > 0:
         cmd += ["-ss", f"{seek_seconds:.3f}"]
     cmd += [
@@ -157,7 +221,7 @@ def _extract_frame_by_index(
         "-frames:v", "1",
         str(dest),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    res = subprocess.run(cmd, capture_output=True, **_TEXT_KW, **_PROC_KW, timeout=60)
     if res.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         stderr = (res.stderr or "").strip().splitlines()[-1:] or [""]
         raise RuntimeError(f"ffmpeg failed (rc={res.returncode}): {stderr[0][:300]}")
@@ -165,14 +229,13 @@ def _extract_frame_by_index(
 
 def _probe_duration_seconds(video_path: Path) -> float:
     """Return the video duration in seconds via ffprobe, or 0.0 if unknown."""
-    import subprocess
 
     res = subprocess.run(
-        ["ffprobe", "-v", "error",
+        [(ffmpeg_exe("ffprobe") or "ffprobe"), "-v", "error",
          "-show_entries", "format=duration",
          "-of", "default=nw=1:nokey=1",
          str(video_path)],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, **_TEXT_KW, **_PROC_KW, timeout=15,
     )
     try:
         return float(res.stdout.strip())
@@ -189,15 +252,14 @@ def _probe_fps(video_path: Path) -> float:
     display tooltips and compute scrub steps; the pipeline re-reads it
     from decord at extraction time anyway).
     """
-    import subprocess
 
     res = subprocess.run(
-        ["ffprobe", "-v", "error",
+        [(ffmpeg_exe("ffprobe") or "ffprobe"), "-v", "error",
          "-select_streams", "v:0",
          "-show_entries", "stream=r_frame_rate",
          "-of", "default=nw=1:nokey=1",
          str(video_path)],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, **_TEXT_KW, **_PROC_KW, timeout=15,
     )
     raw = (res.stdout or "").strip()
     if not raw or raw == "0/0":
@@ -225,15 +287,14 @@ def _probe_vcodec(video_path: Path) -> str:
     ``<video>`` error event, so we can't rely on ``onerror`` to surface the
     Convert button — we check the codec instead.
     """
-    import subprocess
 
     res = subprocess.run(
-        ["ffprobe", "-v", "error",
+        [(ffmpeg_exe("ffprobe") or "ffprobe"), "-v", "error",
          "-select_streams", "v:0",
          "-show_entries", "stream=codec_name",
          "-of", "default=nw=1:nokey=1",
          str(video_path)],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, **_TEXT_KW, **_PROC_KW, timeout=15,
     )
     lines = (res.stdout or "").strip().splitlines()
     return lines[0].strip().lower() if lines else ""
@@ -275,7 +336,7 @@ def _convert_cmd(
     ``-progress pipe:1`` so the caller can compute a percentage.
     """
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        (ffmpeg_exe("ffmpeg") or "ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
         "-i", str(video_path),
     ]
     if mode == "remux":
@@ -313,12 +374,26 @@ def _run_one_ffmpeg(
     the loop is stuck. The timer kills the process at the deadline, which closes
     stdout and lets the loop (then ``wait``) return.
     """
-    import subprocess
-    import threading
 
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        **_TEXT_KW, **_PROC_KW,
     )
+    # Drain stderr on its own thread. If it were only read after the process
+    # exits, a chatty ffmpeg could fill the (small, esp. on Windows) pipe
+    # buffer and block forever while we sit reading stdout.
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for chunk in proc.stderr:
+            stderr_chunks.append(chunk)
+            if len(stderr_chunks) > 400:
+                del stderr_chunks[:200]
+
+    drain = threading.Thread(target=_drain_stderr, daemon=True)
+    drain.start()
     killer = threading.Timer(timeout, proc.kill)
     killer.start()
     try:
@@ -340,8 +415,8 @@ def _run_one_ffmpeg(
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-    stderr = (proc.stderr.read() if proc.stderr else "") or ""
-    return rc, stderr
+    drain.join(timeout=5)
+    return rc, "".join(stderr_chunks)
 
 
 def _transcode_for_playback(
@@ -353,10 +428,9 @@ def _transcode_for_playback(
     refuses (and lavfi test sources have none), so a failed first pass retries
     with ``-an`` before giving up.
     """
-    import shutil as _shutil
 
-    if _shutil.which("ffmpeg") is None:
-        raise RuntimeError("ffmpeg not found on PATH")
+    if ffmpeg_exe("ffmpeg") is None:
+        raise RuntimeError(FFMPEG_MISSING_HELP)
 
     tmp = dest.with_name(dest.stem + ".tmp" + dest.suffix)
     try:
@@ -364,17 +438,17 @@ def _transcode_for_playback(
             _convert_cmd(video_path, tmp, mode, with_audio=True), key, duration,
         )
         if rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-            tmp.unlink(missing_ok=True)
+            safe_unlink(tmp)
             rc, stderr = _run_one_ffmpeg(
                 _convert_cmd(video_path, tmp, mode, with_audio=False), key, duration,
             )
         if rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-            tmp.unlink(missing_ok=True)
+            safe_unlink(tmp)
             last = (stderr or "").strip().splitlines()[-1:] or [""]
             raise RuntimeError(f"ffmpeg failed (rc={rc}): {last[0][:300]}")
-        tmp.replace(dest)
+        atomic_replace(tmp, dest)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        safe_unlink(tmp)
         raise
 
 
