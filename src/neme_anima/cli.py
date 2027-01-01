@@ -94,8 +94,8 @@ def character_copy(
 def _open_registry():
     """The UI's project registry, or None (with a warning) if it cannot be opened.
 
-    The registry is only a list of pointers; a project folder is fully usable
-    without it, so a registry problem must never fail a CLI command.
+    A project folder is fully usable without it, so failure to open the
+    registry does not block CLI commands.
     """
     from neme_anima.server.registry import default_registry
 
@@ -130,8 +130,9 @@ def project_create(
     if clash:
         console.print(f"[red]error:[/red] {clash}")
         raise typer.Exit(code=1)
+    defaults = registry.threshold_defaults() if registry is not None else {}
     try:
-        p = Project.create(folder, name=name)
+        p = Project.create(folder, name=name, thresholds_overrides=defaults)
     except FileExistsError as e:
         console.print(f"[red]error:[/red] {e}")
         raise typer.Exit(code=1) from e

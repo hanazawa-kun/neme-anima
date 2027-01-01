@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, StrictBool
@@ -43,7 +44,7 @@ class LLMConfigBody(BaseModel):
 
 class PatchProjectBody(BaseModel):
     name: str | None = None
-    thresholds_overrides: dict | None = None
+    thresholds_overrides: dict[str, dict[str, Any]] | None = None
     pause_before_tag: bool | None = None
     auto_delete_rejected: bool | None = None
     tag_autocomplete: bool | None = None
@@ -211,12 +212,35 @@ async def create_project(request: Request, body: CreateProjectBody) -> dict:
     if fsutil.inside_code_tree(target):
         raise HTTPException(status_code=400, detail=fsutil.IN_CODE_TREE_HELP)
     _refuse_slug_clash(request, target.name, target)
+    registry = request.app.state.registry
     try:
-        project = Project.create(target, name=body.name)
+        project = Project.create(
+            target, name=body.name, thresholds_overrides=registry.threshold_defaults(),
+        )
     except FileExistsError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
-    request.app.state.registry.register(project)
+    registry.register(project)
     return _project_view(project)
+
+
+@router.get("/defaults/thresholds")
+async def get_threshold_defaults(request: Request) -> dict:
+    return request.app.state.registry.threshold_defaults()
+
+
+@router.put("/{slug}/defaults/thresholds")
+async def save_threshold_defaults(
+    request: Request, project: Project = Depends(deps.get_project),  # noqa: B008
+) -> dict:
+    overrides = project.thresholds_overrides or {}
+    request.app.state.registry.set_threshold_defaults(overrides)
+    return overrides
+
+
+@router.delete("/defaults/thresholds", status_code=204)
+async def clear_threshold_defaults(request: Request) -> Response:
+    request.app.state.registry.set_threshold_defaults({})
+    return Response(status_code=204)
 
 
 @router.post("/register")

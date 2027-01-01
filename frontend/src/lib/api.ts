@@ -79,6 +79,17 @@ export const deleteRejectedFrames = (slug: string) =>
 
 export const getVersion = () => request<{ version: string }>("/api/version");
 
+export const getThresholdDefaults = () =>
+  request<ProjectView["thresholds_overrides"]>("/api/projects/defaults/thresholds");
+
+export const saveThresholdDefaults = (slug: string) =>
+  request<ProjectView["thresholds_overrides"]>(
+    `/api/projects/${encodeURIComponent(slug)}/defaults/thresholds`, { method: "PUT" },
+  );
+
+export const clearThresholdDefaults = () =>
+  request<void>("/api/projects/defaults/thresholds", { method: "DELETE" });
+
 // ---- sources ----
 
 export const addSources = (slug: string, paths: string[]) =>

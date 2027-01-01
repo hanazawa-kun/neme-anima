@@ -51,6 +51,15 @@ def test_cli_created_project_is_visible_through_the_ui_api(tmp_path: Path):
     assert client.get("/api/projects/p1").status_code == 200
 
 
+def test_cli_create_uses_the_shared_threshold_defaults(tmp_path: Path):
+    overrides = {"crop": {"pad_ratio": 0.2}}
+    default_registry().set_threshold_defaults(overrides)
+    target = tmp_path / "from-cli"
+    result = runner.invoke(app, ["project", "create", str(target), "--name", "CLI"])
+    assert result.exit_code == 0, result.output
+    assert Project.load(target).thresholds_overrides == overrides
+
+
 def test_create_refuses_slug_owned_by_another_live_folder(tmp_path: Path):
     runner.invoke(app, ["project", "create", str(tmp_path / "a" / "megumin"), "--name", "A"])
     res = runner.invoke(app, ["project", "create", str(tmp_path / "b" / "megumin"), "--name", "B"])

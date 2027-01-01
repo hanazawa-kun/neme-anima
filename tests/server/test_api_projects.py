@@ -165,6 +165,48 @@ async def test_patch_thresholds_overrides(client, tmp_path: Path):
     assert reloaded.thresholds_overrides["identify"]["body_max_distance_loose"] == 0.22
 
 
+async def test_threshold_defaults_are_copied_only_into_new_projects(client, app, tmp_path: Path):
+    defaults_url = "/api/projects/defaults/thresholds"
+    overrides = {"detect": {"frame_stride": 8}, "tag": {"exclude_tags": ["text"]}}
+    source = "/api/projects/source"
+    await client.post("/api/projects", json={"folder": str(tmp_path / "source"), "name": "source"})
+    response = await client.patch(source, json={
+        "thresholds_overrides": overrides,
+        "manual_crop_enabled": True,
+        "auto_delete_rejected": True,
+        "llm": {"api_key": "project-only"},
+    })
+    assert response.status_code == 200
+    assert (await client.get(defaults_url)).json() == {}
+    assert (await client.put(f"{source}/defaults/thresholds")).json() == overrides
+
+    await client.patch(source, json={"thresholds_overrides": {}})
+    existing = Project.create(tmp_path / "existing", name="existing")
+    await client.post("/api/projects/register", json={"folder": str(existing.root)})
+
+    restarted = create_app(state_dir=app.state.state_dir)
+    async with AsyncClient(transport=ASGITransport(app=restarted), base_url="http://test") as other:
+        assert (await other.get(defaults_url)).json() == overrides
+        response = await other.post("/api/projects", json={
+            "folder": str(tmp_path / "new"), "name": "new",
+        })
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["thresholds_overrides"] == overrides
+        assert body["manual_crop_enabled"] is False
+        assert body["auto_delete_rejected"] is False
+        assert body["llm"]["api_key"] == ""
+        assert (await other.get(source)).json()["thresholds_overrides"] == {}
+        assert (await other.get("/api/projects/existing")).json()["thresholds_overrides"] == {}
+
+        assert (await other.delete(defaults_url)).status_code == 204
+        response = await other.post("/api/projects", json={
+            "folder": str(tmp_path / "after-clear"), "name": "after clear",
+        })
+        assert response.json()["thresholds_overrides"] == {}
+        assert (await other.get("/api/projects/new")).json()["thresholds_overrides"] == overrides
+
+
 async def test_patch_llm_config_persists_and_returns_in_view(
     client, tmp_path: Path,
 ):
@@ -184,7 +226,7 @@ async def test_patch_llm_config_persists_and_returns_in_view(
 
     # Patch only some fields — others stay untouched.
     resp = await client.patch("/api/projects/p", json={
-        "llm": {"enabled": True, "model": "qwen2-vl-7b"}
+        "llm": {"enabled": True, "model": "qwen2-vl-7b", "disable_thinking": True}
     })
     assert resp.status_code == 200
     body = resp.json()
@@ -197,6 +239,7 @@ async def test_patch_llm_config_persists_and_returns_in_view(
     reloaded = Project.load(tmp_path / "p")
     assert reloaded.llm.enabled is True
     assert reloaded.llm.model == "qwen2-vl-7b"
+    assert reloaded.llm.disable_thinking is True
 
 
 async def test_delete_project_unregisters_only(client, tmp_path: Path):

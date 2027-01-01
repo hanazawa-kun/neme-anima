@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ CREATE TABLE IF NOT EXISTS projects (
     last_opened_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS projects_last_opened ON projects(last_opened_at DESC);
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -49,9 +54,9 @@ class RegistryEntry:
 
 
 class ProjectRegistry:
-    """SQLite-backed list of known projects.
+    """SQLite-backed list of known projects and local defaults.
 
-    The registry holds only POINTERS — slug, display name, folder path,
+    Project entries hold only pointers — slug, display name, folder path,
     timestamps. The authoritative project state lives in `<folder>/project.json`,
     so deleting a project from the registry does not delete its files.
     """
@@ -66,6 +71,21 @@ class ProjectRegistry:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def threshold_defaults(self) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'threshold_defaults'",
+            ).fetchone()
+            return json.loads(row["value"]) if row else {}
+
+    def set_threshold_defaults(self, overrides: dict) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('threshold_defaults', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(overrides),),
+            )
 
     def register(self, project: Project) -> RegistryEntry:
         now = datetime.now(UTC).isoformat()

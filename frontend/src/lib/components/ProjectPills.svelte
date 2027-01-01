@@ -1,5 +1,6 @@
 <script lang="ts">
   import { projectsStore } from "$lib/stores/projects.svelte";
+  import { viewStore } from "$lib/stores/view.svelte";
 
   // Delete modal is intentionally mounted in App.svelte, not here — the
   // top bar uses backdrop-blur, which creates a CSS containing block for
@@ -30,6 +31,7 @@
   }
 
   async function selectProject(slug: string) {
+    if (isActive(slug) || !viewStore.confirmLeavingSettings()) return;
     await projectsStore.load(slug);
   }
 </script>
@@ -88,7 +90,7 @@
   <button
     class="w-6 py-1 text-xs rounded-full border border-dashed border-ink-600
            text-slate-500 hover:border-accent-500 hover:text-accent-400"
-    onclick={onopenCreate}
+    onclick={() => { if (viewStore.confirmLeavingSettings()) onopenCreate(); }}
     title="New project"
   >+</button>
 </div>

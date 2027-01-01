@@ -13,6 +13,7 @@ export type CharacterFilter = "all" | "unsorted" | string;
 
 class ViewStore {
   tab = $state<Tab>("frames");
+  settingsDirty = $state(false);
   /** Frames tab: matched characters, discovered clusters, or the low-quality review pile. */
   framesCategory = $state<FramesCategory>("matched");
   density = $state<number>(7); // columns in the frame grid (3-12)
@@ -39,6 +40,10 @@ class ViewStore {
 
   setDensity(n: number) {
     this.density = Math.max(3, Math.min(12, n));
+  }
+
+  confirmLeavingSettings() {
+    return !this.settingsDirty || confirm("Discard unsaved changes to project settings?");
   }
 }
 

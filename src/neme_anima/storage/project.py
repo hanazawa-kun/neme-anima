@@ -250,7 +250,9 @@ class Project:
     # ---------------- factory methods ----------------
 
     @classmethod
-    def create(cls, root: Path, *, name: str) -> Project:
+    def create(
+        cls, root: Path, *, name: str, thresholds_overrides: dict | None = None,
+    ) -> Project:
         root = Path(root)
         if root.exists():
             raise FileExistsError(f"refusing to overwrite existing folder {root}")
@@ -262,6 +264,7 @@ class Project:
             root=root,
             created_at=now,
             characters=[Character(slug=DEFAULT_CHARACTER_SLUG, name=name)],
+            thresholds_overrides=thresholds_overrides or {},
         )
         # Folder skeleton.
         (root / "refs" / ".thumbnails").mkdir(parents=True)
@@ -300,6 +303,7 @@ class Project:
                 model=str(llm_raw.get("model") or ""),
                 prompt=str(llm_raw.get("prompt") or ""),
                 api_key=str(llm_raw.get("api_key") or ""),
+                disable_thinking=bool(llm_raw.get("disable_thinking", False)),
             ),
         )
 

@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import * as api from "$lib/api";
+  import { reportDirty } from "$lib/composables/reportDirty.svelte";
   import { projectsStore } from "$lib/stores/projects.svelte";
+  import { toasts } from "$lib/stores/toasts.svelte";
+  import { viewStore } from "$lib/stores/view.svelte";
   import TagBlacklistInput from "$lib/components/TagBlacklistInput.svelte";
 
   // Mirror of llm.DEFAULT_PROMPT in the backend. Kept here so the textarea
@@ -93,7 +96,7 @@
   );
 
   $effect(() => {
-    overrides = { ...(projectsStore.active?.thresholds_overrides ?? {}) };
+    overrides = $state.snapshot(projectsStore.active?.thresholds_overrides ?? {});
   });
 
   function getValue(section: string, field: string): string {
@@ -116,7 +119,19 @@
   }
 
   let saving = $state(false);
-  let savedAt = $state<number | null>(null);
+  let updatingDefaults = $state(false);
+  let defaultsActive = $state(false);
+
+  onMount(async () => {
+    updatingDefaults = true;
+    try {
+      defaultsActive = Object.keys(await api.getThresholdDefaults()).length > 0;
+    } catch (e) {
+      toasts.error(api.apiMessage(e));
+    } finally {
+      updatingDefaults = false;
+    }
+  });
 
   let appVersion = $state<string>("");
   onMount(async () => {
@@ -281,44 +296,92 @@
     }
   }
 
+  let draft = $derived({
+    name: projectName.trim() || projectsStore.active?.name,
+    thresholds_overrides: overrides,
+    pause_before_tag: pauseBeforeTag,
+    auto_delete_rejected: autoDeleteRejected,
+    tag_autocomplete: tagAutocomplete,
+    manual_crop_enabled: manualCropEnabled,
+    llm: {
+      enabled: llmEnabled && !!llmModel.trim(),
+      endpoint: llmEndpoint.trim() || "http://localhost:1234",
+      model: llmModel.trim(),
+      prompt: llmPrompt === DEFAULT_LLM_PROMPT ? "" : llmPrompt,
+      api_key: llmApiKey.trim(),
+      disable_thinking: llmDisableThinking,
+    },
+  });
+  let thresholdsDirty = $derived(
+    JSON.stringify(overrides) !== JSON.stringify(projectsStore.active?.thresholds_overrides ?? {}),
+  );
+  let dirty = $derived.by(() => {
+    const project = projectsStore.active;
+    return !!project && (
+      thresholdsDirty ||
+      draft.name !== project.name ||
+      draft.pause_before_tag !== project.pause_before_tag ||
+      draft.auto_delete_rejected !== project.auto_delete_rejected ||
+      draft.tag_autocomplete !== project.tag_autocomplete ||
+      draft.manual_crop_enabled !== project.manual_crop_enabled ||
+      Object.keys(draft.llm).some((key) => {
+        const field = key as keyof typeof draft.llm;
+        return draft.llm[field] !== project.llm[field];
+      })
+    );
+  });
+  reportDirty(() => dirty, () => (value) => { viewStore.settingsDirty = value; });
+  onDestroy(() => { viewStore.settingsDirty = false; });
+
+  function beforeUnload(event: BeforeUnloadEvent) {
+    if (!dirty) return;
+    event.preventDefault();
+    event.returnValue = "";
+  }
+
+  async function updateDefaults(clear = false) {
+    const slug = projectsStore.active?.slug;
+    if (!slug || updatingDefaults || (!clear && thresholdsDirty)) return;
+    updatingDefaults = true;
+    try {
+      if (clear) {
+        await api.clearThresholdDefaults();
+        defaultsActive = false;
+        toasts.info("Built-in thresholds restored for future projects.");
+      } else {
+        defaultsActive = Object.keys(await api.saveThresholdDefaults(slug)).length > 0;
+        toasts.info("Saved thresholds as defaults for future projects.");
+      }
+    } catch (e) {
+      toasts.error(api.apiMessage(e));
+    } finally {
+      updatingDefaults = false;
+    }
+  }
+
   async function save() {
     const slug = projectsStore.active?.slug;
-    if (!slug) return;
+    if (!slug || saving || !dirty) return;
     saving = true;
     try {
       const wasAutoDeleteOff = !(projectsStore.active?.auto_delete_rejected ?? false);
       const turningAutoDeleteOn = autoDeleteRejected && wasAutoDeleteOff;
       const existingRejected = projectsStore.active?.rejected_count ?? 0;
-      await api.patchProject(slug, {
-        name: projectName.trim() || projectsStore.active?.name,
-        thresholds_overrides: overrides,
-        pause_before_tag: pauseBeforeTag,
-        auto_delete_rejected: autoDeleteRejected,
-        tag_autocomplete: tagAutocomplete,
-        manual_crop_enabled: manualCropEnabled,
-        llm: {
-          // Force disabled if no model selected — server-side has the same
-          // guard but enforcing it here keeps the saved state self-consistent.
-          enabled: llmEnabled && !!llmModel.trim(),
-          endpoint: llmEndpoint.trim(),
-          model: llmModel.trim(),
-          // Save empty when the user hasn't customized — that lets future
-          // upstream changes to DEFAULT_PROMPT take effect automatically
-          // for projects that never edited the prompt.
-          prompt: llmPrompt === DEFAULT_LLM_PROMPT ? "" : llmPrompt,
-          api_key: llmApiKey.trim(),
-          disable_thinking: llmDisableThinking,
-        },
-      });
+      const saved = await api.patchProject(slug, draft);
+      if (projectsStore.active?.slug !== slug) return;
+      projectsStore.active = saved;
       if (turningAutoDeleteOn && existingRejected > 0) {
         if (confirm(`Delete ${existingRejected} existing rejected frame${existingRejected === 1 ? "" : "s"}?`)) {
-          await api.deleteRejectedFrames(slug);
+          const result = await api.deleteRejectedFrames(slug);
+          if (projectsStore.active?.slug === slug) {
+            projectsStore.active.rejected_count = Math.max(0, saved.rejected_count - result.deleted);
+          }
         }
         // Cancel: keep the setting saved, skip the one-time deletion.
       }
-      await projectsStore.load(slug);
       await projectsStore.refresh();
-      savedAt = Date.now();
+    } catch (e) {
+      toasts.error(api.apiMessage(e));
     } finally {
       saving = false;
     }
@@ -336,7 +399,10 @@
   }
 </script>
 
-<div class="mt-4 max-w-3xl mx-auto">
+<svelte:window onbeforeunload={beforeUnload} />
+
+<fieldset class="mt-4 max-w-3xl mx-auto min-w-0" disabled={saving}>
+  <legend class="sr-only">Per-project settings</legend>
   <div class="flex items-center justify-between mb-4">
     <div class="flex items-baseline gap-2">
       <h2 class="text-base font-semibold text-slate-200">Per-project settings</h2>
@@ -345,16 +411,41 @@
       {/if}
     </div>
     <div class="flex gap-2 items-center">
-      {#if savedAt}
-        <span class="text-xs text-emerald-400">saved</span>
-      {/if}
+      <span role="status" class="text-xs {dirty ? 'text-amber-300' : 'text-slate-400'}">
+        {dirty ? "Unsaved changes" : "All changes saved"}
+      </span>
       <button type="button" onclick={resetAll} class="text-xs text-slate-500 hover:text-slate-300">Reset thresholds</button>
       <button
         type="button"
         onclick={save}
-        disabled={saving}
+        disabled={saving || !dirty}
         class="px-4 py-1.5 text-xs rounded gradient-accent text-white disabled:opacity-50"
       >{saving ? "Saving…" : "Save"}</button>
+    </div>
+  </div>
+
+  <div class="bg-ink-900 border border-ink-700 rounded-xl p-4 mb-3">
+    <h3 class="text-sm font-medium text-slate-200">Threshold defaults for new projects</h3>
+    <p class="text-xs text-slate-400 mt-1 mb-3">
+      Copy this project's saved threshold overrides and tag blacklist to future projects.
+      Existing projects keep their own settings. {defaultsActive ? "Custom defaults are saved." : ""}
+    </p>
+    <div class="flex flex-wrap items-center gap-3">
+      <button
+        type="button"
+        onclick={() => updateDefaults()}
+        disabled={updatingDefaults || thresholdsDirty || !Object.keys(overrides).length}
+        class="px-3 py-1.5 text-xs rounded bg-ink-800 text-slate-200 disabled:opacity-50"
+      >Use saved thresholds as defaults</button>
+      <button
+        type="button"
+        onclick={() => updateDefaults(true)}
+        disabled={updatingDefaults}
+        class="px-3 py-1.5 text-xs rounded bg-ink-800 text-slate-200 disabled:opacity-50"
+      >Clear custom defaults</button>
+      {#if thresholdsDirty}
+        <span class="text-xs text-amber-300">Save threshold changes first.</span>
+      {/if}
     </div>
   </div>
 
@@ -634,4 +725,4 @@
       </div>
     </div>
   {/each}
-</div>
+</fieldset>
